@@ -278,17 +278,10 @@ func (w *writer) Write(p []byte) (int, error) {
 
 	w.d.mutex.Lock()
 	defer w.d.mutex.Unlock()
-	if cap(w.buffer) < len(p)+w.buffSize {
-		data := make([]byte, len(w.buffer), len(p)+w.buffSize)
-		copy(data, w.buffer)
-		w.buffer = data
-	}
+	w.buffer = append(w.buffer, p...)
+	w.buffSize = len(w.buffer)
 
-	w.buffer = w.buffer[:w.buffSize+len(p)]
-	n := copy(w.buffer[w.buffSize:w.buffSize+len(p)], p)
-	w.buffSize += n
-
-	return n, nil
+	return len(p), nil
 }
 
 func (w *writer) Size() int64 {

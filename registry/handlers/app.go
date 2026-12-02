@@ -75,8 +75,9 @@ type App struct {
 
 	// events contains notification related configuration.
 	events struct {
-		sink   events.Sink
-		source notifications.SourceRecord
+		enabled bool
+		sink    events.Sink
+		source  notifications.SourceRecord
 	}
 
 	redis redis.UniversalClient
@@ -523,6 +524,7 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 	// replacing broadcaster with a rabbitmq implementation. It's recommended
 	// that the registry instances also act as the workers to keep deployment
 	// simple.
+	app.events.enabled = len(sinks) > 0
 	app.events.sink = events.NewBroadcaster(sinks...)
 
 	// Populate registry event source
@@ -738,8 +740,10 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			if context.Errors.Len() > 0 {
 				_ = errcode.ServeJSON(w, context.Errors)
 				app.logError(context, context.Errors)
-			} else if status, ok := context.Value("http.response.status").(int); ok && status >= 200 && status <= 399 {
-				dcontext.GetResponseLogger(context).Infof("response completed")
+			} else if dcontext.IsLevelEnabled(context, logrus.InfoLevel) {
+				if status, ok := context.Value("http.response.status").(int); ok && status >= 200 && status <= 399 {
+					dcontext.GetResponseLogger(context).Infof("response completed")
+				}
 			}
 		}()
 
@@ -781,17 +785,24 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 
-			// assign and decorate the authorized repository with an event bridge.
-			context.Repository, context.RepositoryRemover = notifications.Listen(
-				repository,
-				context.App.repoRemover,
-				app.eventBridge(context, r))
+			// assign and decorate the authorized repository with an event bridge when sinks are configured.
+			if app.events.enabled {
+				context.Repository, context.RepositoryRemover = notifications.Listen(
+					repository,
+					context.App.repoRemover,
+					app.eventBridge(context, r))
+			} else {
+				context.Repository = repository
+				context.RepositoryRemover = context.App.repoRemover
+			}
 
-			context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
-			if err != nil {
-				dcontext.GetLogger(context).Errorf("error initializing repository middleware: %v", err)
-				context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-				return
+			if len(app.Config.Middleware["repository"]) > 0 {
+				context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
+				if err != nil {
+					dcontext.GetLogger(context).Errorf("error initializing repository middleware: %v", err)
+					context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+					return
+				}
 			}
 		}
 

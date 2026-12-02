@@ -98,6 +98,20 @@ func SetDefaultLogger(logger Logger) {
 	defaultLoggerMu.Unlock()
 }
 
+// IsLevelEnabled reports whether the logger associated with ctx will emit
+// entries at the given logrus level.
+func IsLevelEnabled(ctx context.Context, level logrus.Level) bool {
+	if loggerInterface := ctx.Value(loggerKey{}); loggerInterface != nil {
+		if lgr, ok := loggerInterface.(*logrus.Entry); ok && lgr.Logger != nil {
+			return lgr.Logger.IsLevelEnabled(level)
+		}
+	}
+	defaultLoggerMu.RLock()
+	enabled := defaultLogger.Logger.IsLevelEnabled(level)
+	defaultLoggerMu.RUnlock()
+	return enabled
+}
+
 // GetLogrusLogger returns the logrus logger for the context. If one more keys
 // are provided, they will be resolved on the context and included in the
 // logger. Only use this function if specific logrus functionality is
@@ -114,25 +128,36 @@ func getLogrusLogger(ctx context.Context, keys ...any) *logrus.Entry {
 	}
 
 	if logger == nil {
-		fields := logrus.Fields{}
-
-		// Fill in the instance id, if we have it.
 		instanceID := ctx.Value("instance.id")
-		if instanceID != nil {
-			fields["instance.id"] = instanceID
-		}
 
 		defaultLoggerMu.RLock()
-		logger = defaultLogger.WithFields(fields)
+		base := defaultLogger
 		defaultLoggerMu.RUnlock()
+
+		if instanceID != nil {
+			logger = base.WithField("instance.id", instanceID)
+		} else {
+			logger = base
+		}
 	}
 
-	fields := logrus.Fields{}
+	if len(keys) == 0 {
+		return logger
+	}
+
+	var fields logrus.Fields
 	for _, key := range keys {
 		v := ctx.Value(key)
 		if v != nil {
+			if fields == nil {
+				fields = make(logrus.Fields, len(keys))
+			}
 			fields[fmt.Sprint(key)] = v
 		}
+	}
+
+	if len(fields) == 0 {
+		return logger
 	}
 
 	return logger.WithFields(fields)
