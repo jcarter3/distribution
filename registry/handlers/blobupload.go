@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -75,29 +75,37 @@ type blobUploadHandler struct {
 // StartBlobUpload begins the blob upload process and allocates a server-side
 // blob writer session, optionally mounting the blob from a separate repository.
 func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Request) {
-	var options []distribution.BlobCreateOption
-
 	fromRepo := r.URL.Query().Get("from")
 	mountDigest := r.URL.Query().Get("mount")
+	repoName := buh.RepoName.Name()
 
 	if mountDigest != "" && fromRepo != "" {
-		opt, err := buh.createBlobMountOption(fromRepo, mountDigest)
-		if opt != nil && err == nil {
-			options = append(options, opt)
+		if dgst, err := digest.Parse(mountDigest); err == nil {
+			if fromRef, err := reference.WithName(fromRepo); err == nil {
+				desc, err := buh.flatRegistry.MountBlob(buh, fromRepo, repoName, dgst)
+				if err == nil {
+					if l := buh.notify(r); l != nil {
+						if err := l.BlobMounted(buh.RepoName, desc, fromRef); err != nil {
+							slog.ErrorContext(buh, "error dispatching blob mount to listener", "error", err)
+						}
+					}
+					if err := buh.writeBlobCreatedHeaders(w, r, desc); err != nil {
+						buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+					}
+					return
+				}
+				// Per the OCI distribution spec, if mounting fails, fall through
+				// and initiate a regular upload session.
+			}
 		}
 	}
 
-	blobs := buh.Repository.Blobs(buh)
-	upload, err := blobs.Create(buh, options...)
+	upload, err := buh.flatRegistry.PushBlobChunked(buh, repoName, 0)
 	if err != nil {
-		if ebm, ok := err.(distribution.ErrBlobMounted); ok {
-			if err := buh.writeBlobCreatedHeaders(w, r, ebm.Descriptor); err != nil {
-				buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-			}
-		} else if err == distribution.ErrUnsupported {
+		if errors.Is(err, distribution.ErrUnsupported) {
 			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnsupported)
 		} else {
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+			buh.Errors = append(buh.Errors, toErrcodeErrors(err)...)
 		}
 		return
 	}
@@ -116,8 +124,7 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 // GetUploadStatus returns the status of a given upload, identified by id.
 func (buh *blobUploadHandler) GetUploadStatus(w http.ResponseWriter, r *http.Request) {
 	if buh.Upload == nil {
-		blobs := buh.Repository.Blobs(buh)
-		upload, err := blobs.Resume(buh, buh.UUID)
+		upload, err := buh.flatRegistry.PushBlobChunkedResume(buh, buh.RepoName.Name(), buh.UUID, -1, 0)
 		if err != nil {
 			if err == distribution.ErrBlobUploadUnknown {
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
@@ -281,6 +288,13 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 
 		return
 	}
+
+	if l := buh.notify(r); l != nil {
+		if err := l.BlobPushed(buh.RepoName, desc); err != nil {
+			slog.ErrorContext(buh, "error dispatching blob push to listener", "error", err)
+		}
+	}
+
 	if err := buh.writeBlobCreatedHeaders(w, r, desc); err != nil {
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 		return
@@ -313,8 +327,9 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 	}
 	buh.State = state
 
-	if state.Name != ctx.Repository.Named().Name() {
-		slog.InfoContext(ctx, "mismatched repository name in upload state", "state_name", state.Name, "repo", buh.Repository.Named().Name())
+	repoName := ctx.RepoName.Name()
+	if state.Name != repoName {
+		slog.InfoContext(ctx, "mismatched repository name in upload state", "state_name", state.Name, "repo", repoName)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
 		return false
 	}
@@ -325,8 +340,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 		return false
 	}
 
-	blobs := ctx.Repository.Blobs(buh)
-	upload, err := blobs.Resume(buh, buh.UUID)
+	upload, err := ctx.flatRegistry.PushBlobChunkedResume(buh, repoName, buh.UUID, state.Offset, 0)
 	if err != nil {
 		slog.ErrorContext(ctx, "error resolving upload", "error", err)
 		if err == distribution.ErrBlobUploadUnknown {
@@ -353,7 +367,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 // left to the caller.
 func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.Request) error {
 	// TODO(stevvooe): Need a better way to manage the upload state automatically.
-	buh.State.Name = buh.Repository.Named().Name()
+	buh.State.Name = buh.RepoName.Name()
 	buh.State.UUID = buh.Upload.ID()
 	if err := buh.Upload.Close(); err != nil {
 		return err
@@ -368,7 +382,7 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 	}
 
 	uploadURL, err := buh.getURLBuilder(r).BuildBlobUploadChunkURL(
-		buh.Repository.Named(), buh.Upload.ID(),
+		buh.RepoName, buh.Upload.ID(),
 		url.Values{
 			"_state": []string{token},
 		})
@@ -391,33 +405,11 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 	return nil
 }
 
-// mountBlob attempts to mount a blob from another repository by its digest. If
-// successful, the blob is linked into the blob store and 201 Created is
-// returned with the canonical url of the blob.
-func (buh *blobUploadHandler) createBlobMountOption(fromRepo, mountDigest string) (distribution.BlobCreateOption, error) {
-	dgst, err := digest.Parse(mountDigest)
-	if err != nil {
-		return nil, err
-	}
-
-	ref, err := reference.WithName(fromRepo)
-	if err != nil {
-		return nil, err
-	}
-
-	canonical, err := reference.WithDigest(ref, dgst)
-	if err != nil {
-		return nil, err
-	}
-
-	return storage.WithMountFrom(canonical), nil
-}
-
 // writeBlobCreatedHeaders writes the standard headers describing a newly
 // created blob. A 201 Created is written as well as the canonical URL and
 // blob digest.
 func (buh *blobUploadHandler) writeBlobCreatedHeaders(w http.ResponseWriter, r *http.Request, desc v1.Descriptor) error {
-	ref, err := reference.WithDigest(buh.Repository.Named(), desc.Digest)
+	ref, err := reference.WithDigest(buh.RepoName, desc.Digest)
 	if err != nil {
 		return err
 	}

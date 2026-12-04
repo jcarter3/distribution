@@ -797,6 +797,7 @@ func TestBlobUploadResponseCloseError(t *testing.T) {
 		Context: &Context{
 			App:        env.app,
 			Context:    env.ctx,
+			RepoName:   repository.Named(),
 			Repository: repository,
 			urlBuilder: env.builder,
 		},
