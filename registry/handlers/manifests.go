@@ -4,24 +4,23 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -96,86 +95,84 @@ type manifestHandler struct {
 // GetManifest fetches the image manifest from the storage backend, if it exists.
 func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) {
 	slog.DebugContext(imh, "GetImageManifest")
-	manifests, err := imh.Repository.Manifests(imh)
-	if err != nil {
-		imh.Errors = append(imh.Errors, err)
-		return
-	}
+
 	var supports [numStorageTypes]bool
 
 	// this parsing of Accept headers is not quite as full-featured as godoc.org's parser, but we don't care about "q=" values
 	// https://github.com/golang/gddo/blob/e91d4165076d7474d20abda83f92d15c7ebc3e81/httputil/header/header.go#L165-L202
 	for _, acceptHeader := range r.Header["Accept"] {
-		// r.Header[...] is a slice in case the request contains the same header more than once
-		// if the header isn't set, we'll get the zero value, which "range" will handle gracefully
-
-		// we need to split each header value on "," to get the full list of "Accept" values (per RFC 2616)
-		// https://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.1
 		for mediaType := range strings.SplitSeq(acceptHeader, ",") {
-			if mediaType, _, err = mime.ParseMediaType(mediaType); err != nil {
+			mt, _, err := mime.ParseMediaType(mediaType)
+			if err != nil {
 				continue
 			}
 
-			if mediaType == schema2.MediaTypeManifest {
+			switch mt {
+			case schema2.MediaTypeManifest:
 				supports[manifestSchema2] = true
-			}
-			if mediaType == manifestlist.MediaTypeManifestList {
+			case manifestlist.MediaTypeManifestList:
 				supports[manifestlistSchema] = true
-			}
-			if mediaType == v1.MediaTypeImageManifest {
+			case v1.MediaTypeImageManifest:
 				supports[ociSchema] = true
-			}
-			if mediaType == v1.MediaTypeImageIndex {
+			case v1.MediaTypeImageIndex:
 				supports[ociImageIndexSchema] = true
 			}
 		}
 	}
 
+	repo := imh.RepoName.Name()
+
+	var (
+		br   distribution.BlobReader
+		desc v1.Descriptor
+		p    []byte
+		err  error
+	)
+
 	if imh.Tag != "" {
-		tags := imh.Repository.Tags(imh)
-		desc, err := tags.Get(imh, imh.Tag)
-		if err != nil {
-			if _, ok := err.(distribution.ErrTagUnknown); ok {
-				imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithDetail(err))
-			} else {
-				imh.Errors = append(imh.Errors, toErrcodeErrors(err)...)
+		if r.Header.Get("If-None-Match") != "" {
+			// Resolve tag first so conditional requests can return 304 without
+			// reading the full manifest payload.
+			desc, err = imh.flatRegistry.ResolveTag(imh, repo, imh.Tag)
+			if err != nil {
+				imh.appendManifestGetError(err)
+				return
 			}
+			imh.Digest = desc.Digest
+			if etagMatch(r, imh.Digest.String()) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			br, err = imh.flatRegistry.GetManifest(imh, repo, imh.Digest)
+		} else {
+			br, err = imh.flatRegistry.GetTag(imh, repo, imh.Tag)
+		}
+		if err != nil {
+			imh.appendManifestGetError(err)
 			return
 		}
+		desc = br.Descriptor()
 		imh.Digest = desc.Digest
+	} else {
+		if etagMatch(r, imh.Digest.String()) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		br, err = imh.flatRegistry.GetManifest(imh, repo, imh.Digest)
+		if err != nil {
+			imh.appendManifestGetError(err)
+			return
+		}
+		desc = br.Descriptor()
 	}
-
-	if etagMatch(r, imh.Digest.String()) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
-	var options []distribution.ManifestServiceOption
-	if imh.Tag != "" {
-		options = append(options, distribution.WithTag(imh.Tag))
-	}
-	manifest, err := manifests.Get(imh, imh.Digest, options...)
+	p, err = io.ReadAll(br)
+	_ = br.Close()
 	if err != nil {
-		if _, ok := err.(distribution.ErrManifestUnknownRevision); ok {
-			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithDetail(err))
-		} else {
-			imh.Errors = append(imh.Errors, toErrcodeErrors(err)...)
-		}
+		imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 		return
 	}
-	// determine the type of the returned manifest
-	manifestType := manifestSchema2
-	manifestList, isManifestList := manifest.(*manifestlist.DeserializedManifestList)
-	if _, isOCImanifest := manifest.(*ocischema.DeserializedManifest); isOCImanifest {
-		manifestType = ociSchema
-	} else if isManifestList {
-		switch manifestList.MediaType {
-		case manifestlist.MediaTypeManifestList:
-			manifestType = manifestlistSchema
-		case v1.MediaTypeImageIndex:
-			manifestType = ociImageIndexSchema
-		}
-	}
+
+	manifestType := mediaTypeToStorageType(desc.MediaType)
 
 	if manifestType == ociSchema && !supports[ociSchema] {
 		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithMessage("OCI manifest found, but accept header does not support OCI manifests"))
@@ -187,11 +184,20 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if imh.Tag != "" && manifestType == manifestlistSchema && !supports[manifestlistSchema] {
-		// Rewrite manifest in schema1 format
+		// Rewrite manifest in schema1/default-platform format for old clients
 		slog.InfoContext(imh, "rewriting manifest list in schema1 format to support old client", "digest", imh.Digest.String())
 
-		// Find the image manifest corresponding to the default
-		// platform
+		manifest, _, err := distribution.UnmarshalManifest(desc.MediaType, p)
+		if err != nil {
+			imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+			return
+		}
+		manifestList, ok := manifest.(*manifestlist.DeserializedManifestList)
+		if !ok {
+			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown)
+			return
+		}
+
 		var manifestDigest digest.Digest
 		for _, manifestDescriptor := range manifestList.Manifests {
 			if manifestDescriptor.Platform.Architecture == defaultArch && manifestDescriptor.Platform.OS == defaultOS {
@@ -199,13 +205,12 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 				break
 			}
 		}
-
 		if manifestDigest == "" {
 			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown)
 			return
 		}
 
-		manifest, err = manifests.Get(imh, manifestDigest)
+		subReader, err := imh.flatRegistry.GetManifest(imh, repo, manifestDigest)
 		if err != nil {
 			if _, ok := err.(distribution.ErrManifestUnknownRevision); ok {
 				imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithDetail(err))
@@ -214,22 +219,35 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 			}
 			return
 		}
+		desc = subReader.Descriptor()
+		p, err = io.ReadAll(subReader)
+		_ = subReader.Close()
+		if err != nil {
+			imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+			return
+		}
 
-		if _, isSchema2 := manifest.(*schema2.DeserializedManifest); isSchema2 && !supports[manifestSchema2] {
+		if desc.MediaType == schema2.MediaTypeManifest && !supports[manifestSchema2] {
 			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithMessage("Schema 2 manifest not supported by client"))
 			return
-		} else {
-			imh.Digest = manifestDigest
+		}
+		imh.Digest = manifestDigest
+	}
+
+	if l := imh.notify(r); l != nil {
+		if manifest, _, err := distribution.UnmarshalManifest(desc.MediaType, p); err == nil {
+			var opts []distribution.ManifestServiceOption
+			if imh.Tag != "" {
+				opts = append(opts, distribution.WithTag(imh.Tag))
+			}
+			if err := l.ManifestPulled(imh.RepoName, manifest, opts...); err != nil {
+				slog.ErrorContext(imh, "error dispatching manifest pull to listener", "error", err)
+			}
 		}
 	}
 
-	ct, p, err := manifest.Payload()
-	if err != nil {
-		return
-	}
-
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Length", fmt.Sprint(len(p)))
+	w.Header().Set("Content-Type", desc.MediaType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(p)))
 	w.Header().Set("Docker-Content-Digest", imh.Digest.String())
 	w.Header().Set("Etag", fmt.Sprintf(`"%s"`, imh.Digest))
 
@@ -240,6 +258,28 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 
 	if _, err := w.Write(p); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+
+func (imh *manifestHandler) appendManifestGetError(err error) {
+	switch err.(type) {
+	case distribution.ErrTagUnknown, distribution.ErrManifestUnknownRevision:
+		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithDetail(err))
+	default:
+		imh.Errors = append(imh.Errors, toErrcodeErrors(err)...)
+	}
+}
+
+func mediaTypeToStorageType(mt string) storageType {
+	switch mt {
+	case v1.MediaTypeImageManifest:
+		return ociSchema
+	case manifestlist.MediaTypeManifestList:
+		return manifestlistSchema
+	case v1.MediaTypeImageIndex:
+		return ociImageIndexSchema
+	default:
+		return manifestSchema2
 	}
 }
 
@@ -255,11 +295,6 @@ func etagMatch(r *http.Request, etag string) bool {
 // PutManifest validates and stores a manifest in the registry.
 func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) {
 	slog.DebugContext(imh, "PutImageManifest")
-	manifests, err := imh.Repository.Manifests(imh)
-	if err != nil {
-		imh.Errors = append(imh.Errors, err)
-		return
-	}
 
 	var jsonBuf bytes.Buffer
 	if err := copyFullPayload(imh, w, r, &jsonBuf, maxManifestBodySize, "image manifest PUT"); err != nil {
@@ -268,8 +303,9 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	payload := jsonBuf.Bytes()
 	mediaType := r.Header.Get("Content-Type")
-	manifest, desc, err := distribution.UnmarshalManifest(mediaType, jsonBuf.Bytes())
+	manifest, desc, err := distribution.UnmarshalManifest(mediaType, payload)
 	if err != nil {
 		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(err))
 		return
@@ -289,16 +325,10 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	isAnOCIManifest := mediaType == v1.MediaTypeImageManifest || mediaType == v1.MediaTypeImageIndex
-
 	if isAnOCIManifest {
 		slog.DebugContext(imh, "Putting an OCI Manifest!")
 	} else {
 		slog.DebugContext(imh, "Putting a Docker Manifest!")
-	}
-
-	var options []distribution.ManifestServiceOption
-	if imh.Tag != "" {
-		options = append(options, distribution.WithTag(imh.Tag))
 	}
 
 	if err := imh.applyResourcePolicy(manifest); err != nil {
@@ -306,15 +336,27 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	_, err = manifests.Put(imh, manifest, options...)
+	var params *distribution.PushManifestParams
+	if imh.Tag != "" {
+		params = &distribution.PushManifestParams{
+			Digest: imh.Digest,
+			Tags:   []string{imh.Tag},
+		}
+	} else {
+		params = &distribution.PushManifestParams{
+			Digest: imh.Digest,
+		}
+	}
+
+	_, err = imh.flatRegistry.PushManifest(imh, imh.RepoName.Name(), mediaType, payload, params)
 	if err != nil {
 		// TODO(stevvooe): These error handling switches really need to be
 		// handled by an app global mapper.
-		if err == distribution.ErrUnsupported {
+		if errors.Is(err, distribution.ErrUnsupported) {
 			imh.Errors = append(imh.Errors, errcode.ErrorCodeUnsupported)
 			return
 		}
-		if err == distribution.ErrAccessDenied {
+		if errors.Is(err, distribution.ErrAccessDenied) {
 			imh.Errors = append(imh.Errors, errcode.ErrorCodeDenied)
 			return
 		}
@@ -337,27 +379,24 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 					}
 				}
 			}
-		case errcode.Error:
-			imh.Errors = append(imh.Errors, err)
 		default:
-			imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+			imh.Errors = append(imh.Errors, toErrcodeErrors(err)...)
 		}
 		return
 	}
 
-	// Tag this manifest
-	if imh.Tag != "" {
-		tags := imh.Repository.Tags(imh)
-		err = tags.Tag(imh, imh.Tag, desc)
-		if err != nil {
-			imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-			return
+	if l := imh.notify(r); l != nil {
+		var opts []distribution.ManifestServiceOption
+		if imh.Tag != "" {
+			opts = append(opts, distribution.WithTag(imh.Tag))
 		}
-
+		if err := l.ManifestPushed(imh.RepoName, manifest, opts...); err != nil {
+			slog.ErrorContext(imh, "error dispatching manifest push to listener", "error", err)
+		}
 	}
 
 	// Construct a canonical url for the uploaded manifest.
-	ref, err := reference.WithDigest(imh.Repository.Named(), imh.Digest)
+	ref, err := reference.WithDigest(imh.RepoName, imh.Digest)
 	if err != nil {
 		imh.Errors = append(imh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 		return
@@ -420,7 +459,7 @@ func (imh *manifestHandler) applyResourcePolicy(manifest distribution.Manifest) 
 	}
 
 	resources := authorizedResources(imh)
-	n := imh.Repository.Named().Name()
+	n := imh.RepoName.Name()
 
 	var foundResource bool
 	for _, r := range resources {
@@ -457,10 +496,11 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	repo := imh.RepoName.Name()
+
 	if imh.Tag != "" {
 		slog.DebugContext(imh, "DeleteImageTag")
-		tagService := imh.Repository.Tags(imh.Context)
-		if err := tagService.Untag(imh.Context, imh.Tag); err != nil {
+		if err := imh.flatRegistry.DeleteTag(imh.Context, repo, imh.Tag); err != nil {
 			if errors.Is(err, distribution.ErrUnsupported) {
 				imh.Errors = append(imh.Errors, errcode.ErrorCodeUnsupported.WithDetail(err))
 				return
@@ -473,18 +513,16 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 			}
 			return
 		}
+		if l := imh.notify(r); l != nil {
+			if err := l.TagDeleted(imh.RepoName, imh.Tag); err != nil {
+				slog.ErrorContext(imh, "error dispatching tag deleted to listener", "error", err)
+			}
+		}
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
-	manifests, err := imh.Repository.Manifests(imh)
-	if err != nil {
-		imh.Errors = append(imh.Errors, err)
-		return
-	}
-
-	err = manifests.Delete(imh, imh.Digest)
-	if err != nil {
+	if err := imh.flatRegistry.DeleteManifest(imh, repo, imh.Digest); err != nil {
 		switch err {
 		case digest.ErrDigestUnsupported, digest.ErrDigestInvalidFormat:
 			imh.Errors = append(imh.Errors, errcode.ErrorCodeDigestInvalid)
@@ -501,32 +539,11 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	tagService := imh.Repository.Tags(imh)
-	referencedTags, err := tagService.Lookup(imh, v1.Descriptor{Digest: imh.Digest})
-	if err != nil {
-		imh.Errors = append(imh.Errors, err)
-		return
+	if l := imh.notify(r); l != nil {
+		if err := l.ManifestDeleted(imh.RepoName, imh.Digest); err != nil {
+			slog.ErrorContext(imh, "error dispatching manifest delete to listener", "error", err)
+		}
 	}
-
-	var (
-		errs []error
-		mu   sync.Mutex
-	)
-	g := errgroup.Group{}
-	g.SetLimit(storage.DefaultConcurrencyLimit)
-	for _, tag := range referencedTags {
-
-		g.Go(func() error {
-			if err := tagService.Untag(imh, tag); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			}
-			return nil
-		})
-	}
-	_ = g.Wait() // imh will record all errors, so ignore the error of Wait()
-	imh.Errors = errs
 
 	w.WriteHeader(http.StatusAccepted)
 }

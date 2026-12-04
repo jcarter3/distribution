@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 )
 
@@ -104,6 +105,10 @@ func toErrcodeErrors(err error) errcode.Errors {
 		return err
 	case errcode.Error:
 		return errcode.Errors{err}
+	case distribution.ErrRepositoryUnknown:
+		return errcode.Errors{errcode.ErrorCodeNameUnknown.WithDetail(err)}
+	case distribution.ErrRepositoryNameInvalid:
+		return errcode.Errors{errcode.ErrorCodeNameInvalid.WithDetail(err)}
 	default:
 		return errcode.Errors{errcode.ErrorCodeUnknown.WithDetail(err)}
 	}

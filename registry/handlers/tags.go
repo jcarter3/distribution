@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -33,7 +32,7 @@ type tagsAPIResponse struct {
 
 // GetTags returns a json list of tags for a specific image name.
 func (th *tagsHandler) GetTags(w http.ResponseWriter, r *http.Request) {
-	var moreEntries = true
+	moreEntries := false
 
 	q := r.URL.Query()
 	lastEntry := q.Get("last")
@@ -56,30 +55,35 @@ func (th *tagsHandler) GetTags(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filled := make([]string, 0)
+	repoName := th.RepoName.Name()
 
-	if limit == 0 {
-		moreEntries = false
-	} else {
-		tagService := th.Repository.Tags(th)
-		// if limit is -1, we want to list all the tags, and receive a io.EOF error
-		returnedTags, err := tagService.List(th.Context, limit, lastEntry)
-		if err != nil {
-			if err != io.EOF {
+	if limit != 0 {
+		var params *distribution.ListParams
+		if limit > 0 || lastEntry != "" {
+			queryLimit := 0
+			if limit > 0 {
+				queryLimit = limit
+			}
+			params = &distribution.ListParams{
+				StartAfter: lastEntry,
+				Limit:      queryLimit,
+			}
+		}
+
+		for tag, err := range th.flatRegistry.Tags(th.Context, repoName, params) {
+			if err != nil {
 				switch err := err.(type) {
 				case distribution.ErrRepositoryUnknown:
-					th.Errors = append(th.Errors, errcode.ErrorCodeNameUnknown.WithDetail(map[string]string{"name": th.Repository.Named().Name()}))
-				case errcode.Error:
-					th.Errors = append(th.Errors, err)
+					th.Errors = append(th.Errors, errcode.ErrorCodeNameUnknown.WithDetail(map[string]string{"name": repoName}))
 				default:
-					th.Errors = append(th.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+					th.Errors = append(th.Errors, toErrcodeErrors(err)...)
 				}
 				return
 			}
-			// err is either io.EOF
-			moreEntries = false
+			filled = append(filled, tag)
 		}
-		if returnedTags != nil {
-			filled = returnedTags
+		if limit > 0 && len(filled) == limit {
+			moreEntries = true
 		}
 	}
 
@@ -98,7 +102,7 @@ func (th *tagsHandler) GetTags(w http.ResponseWriter, r *http.Request) {
 
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(tagsAPIResponse{
-		Name: th.Repository.Named().Name(),
+		Name: repoName,
 		Tags: filled,
 	}); err != nil {
 		th.Errors = append(th.Errors, errcode.ErrorCodeUnknown.WithDetail(err))

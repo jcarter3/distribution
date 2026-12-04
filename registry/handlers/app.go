@@ -65,7 +65,8 @@ type App struct {
 
 	router           *mux.Router                    // main application router, configured with dispatchers
 	driver           storagedriver.StorageDriver    // driver maintains the app global storage driver instance.
-	registry         distribution.Namespace         // registry is the primary registry backend for the app instance.
+	registry         distribution.Namespace         // registry is the legacy namespace backend (used for proxy/middleware until migrated).
+	flatRegistry     distribution.Registry          // flatRegistry is the flat domain registry backend.
 	repoRemover      distribution.RepositoryRemover // repoRemover provides ability to delete repos
 	accessController auth.AccessController          // main access controller for application
 
@@ -89,6 +90,9 @@ type App struct {
 
 	// deleteEnabled is true if the registry is configured to enable deletions.
 	deleteEnabled bool
+
+	// hasRepoMiddleware is true when legacy repository middleware is configured.
+	hasRepoMiddleware bool
 
 	cancel context.CancelFunc
 
@@ -370,6 +374,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	if !ok {
 		slog.WarnContext(app, "Registry does not implement RepositoryRemover. Will not be able to delete repos and tags")
 	}
+
+	app.hasRepoMiddleware = len(config.Middleware["repository"]) > 0
+	app.flatRegistry = storage.AdaptNamespace(app.registry)
 
 	return app
 }
@@ -753,39 +760,33 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				}))
 				return
 			}
-			repository, err := app.registry.Repository(context, nameRef)
-			if err != nil {
-				slog.ErrorContext(context, "error resolving repository", "error", err)
+			context.RepoName = nameRef
+			context.RepositoryRemover = context.App.repoRemover
 
-				switch err := err.(type) {
-				case distribution.ErrRepositoryUnknown:
-					context.Errors = append(context.Errors, errcode.ErrorCodeNameUnknown.WithDetail(err))
-				case distribution.ErrRepositoryNameInvalid:
-					context.Errors = append(context.Errors, errcode.ErrorCodeNameInvalid.WithDetail(err))
-				case errcode.Error:
-					context.Errors = append(context.Errors, err)
-				default:
-					context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+			if app.isCache || app.hasRepoMiddleware {
+				repository, err := app.registry.Repository(context, nameRef)
+				if err != nil {
+					slog.ErrorContext(context, "error resolving repository", "error", err)
+
+					switch err := err.(type) {
+					case distribution.ErrRepositoryUnknown:
+						context.Errors = append(context.Errors, errcode.ErrorCodeNameUnknown.WithDetail(err))
+					case distribution.ErrRepositoryNameInvalid:
+						context.Errors = append(context.Errors, errcode.ErrorCodeNameInvalid.WithDetail(err))
+					case errcode.Error:
+						context.Errors = append(context.Errors, err)
+					default:
+						context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+					}
+					return
 				}
-				return
-			}
 
-			if app.events.sink != nil {
-				// assign and decorate the authorized repository with an event bridge.
-				context.Repository, context.RepositoryRemover = notifications.Listen(
-					repository,
-					context.App.repoRemover,
-					app.eventBridge(context, r))
-			} else {
-				context.Repository = repository
-				context.RepositoryRemover = context.App.repoRemover
-			}
-
-			context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
-			if err != nil {
-				slog.ErrorContext(context, "error initializing repository middleware", "error", err)
-				context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-				return
+				context.Repository, err = applyRepoMiddleware(app, repository, app.Config.Middleware["repository"])
+				if err != nil {
+					slog.ErrorContext(context, "error initializing repository middleware", "error", err)
+					context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+					return
+				}
 			}
 		}
 

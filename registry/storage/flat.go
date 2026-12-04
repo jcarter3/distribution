@@ -7,17 +7,19 @@ import (
 	"iter"
 	"net/http"
 	"sort"
+	"sync"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/sync/errgroup"
 )
 
 var (
 	_ distribution.Registry       = (*namespaceAdapter)(nil)
-	_ distribution.BlobRedirecter = (*namespaceAdapter)(nil)
+	_ distribution.BlobRedirecter = (*redirectingNamespaceAdapter)(nil)
 )
 
 // NewFlatRegistry constructs a storage-backed Registry implementing the flat
@@ -35,10 +37,32 @@ func NewFlatRegistry(ctx context.Context, d driver.StorageDriver, options ...Reg
 // distribution.ErrUnsupported via the embedded *distribution.Funcs.
 func AdaptNamespace(ns distribution.Namespace) distribution.Registry {
 	reg, _ := ns.(*registry)
-	return &namespaceAdapter{
+	base := &namespaceAdapter{
 		ns:  ns,
 		reg: reg,
 	}
+	if reg != nil && reg.blobServer != nil && reg.blobServer.redirect {
+		return &redirectingNamespaceAdapter{namespaceAdapter: base}
+	}
+	return base
+}
+
+type redirectingNamespaceAdapter struct {
+	*namespaceAdapter
+}
+
+func (a *redirectingNamespaceAdapter) Unwrap() distribution.Registry {
+	return a.namespaceAdapter
+}
+
+// RedirectBlob implements distribution.BlobRedirecter when the underlying
+// *storage.registry has redirect enabled.
+func (a *redirectingNamespaceAdapter) RedirectBlob(r *http.Request, _ string, desc v1.Descriptor) (string, error) {
+	p, err := a.reg.blobServer.pathFn(desc.Digest)
+	if err != nil {
+		return "", err
+	}
+	return a.reg.blobServer.driver.RedirectURL(r, p)
 }
 
 type namespaceAdapter struct {
@@ -47,7 +71,15 @@ type namespaceAdapter struct {
 	reg *registry // non-nil when ns is *storage.registry
 }
 
+type repoName string
+
+func (n repoName) Name() string   { return string(n) }
+func (n repoName) String() string { return string(n) }
+
 func (a *namespaceAdapter) repository(ctx context.Context, repo string) (distribution.Repository, error) {
+	if a.reg != nil {
+		return a.reg.Repository(ctx, repoName(repo))
+	}
 	named, err := reference.WithName(repo)
 	if err != nil {
 		return nil, distribution.ErrRepositoryNameInvalid{
@@ -78,9 +110,30 @@ func (a *namespaceAdapter) GetBlob(ctx context.Context, repo string, dgst digest
 	if err != nil {
 		return nil, err
 	}
-	rc, err := blobs.Open(ctx, dgst)
-	if err != nil {
-		return nil, err
+	var rc io.ReadSeekCloser
+	if a.reg != nil {
+		// Open directly using the already-resolved descriptor to avoid a
+		// redundant global Stat and preserve seekable/sendfile reads.
+		p, err := a.reg.blobStore.path(desc.Digest)
+		if err != nil {
+			return nil, err
+		}
+		if seekable, ok := a.reg.driver.(seekableReaderDriver); ok {
+			rc, err = seekable.ReadSeeker(ctx, p)
+			if _, ok := err.(driver.PathNotFoundError); ok {
+				return nil, distribution.ErrBlobUnknown
+			}
+		} else {
+			rc, err = newFileReader(ctx, a.reg.driver, p, desc.Size)
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		rc, err = blobs.Open(ctx, dgst)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &seekableBlobReader{ReadSeekCloser: rc, desc: desc}, nil
 }
@@ -177,7 +230,23 @@ func (a *namespaceAdapter) ResolveTag(ctx context.Context, repo string, tag stri
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	return a.ResolveManifest(ctx, repo, tagDesc.Digest)
+	ms, err := r.Manifests(ctx)
+	if err != nil {
+		return v1.Descriptor{}, err
+	}
+	m, err := ms.Get(ctx, tagDesc.Digest)
+	if err != nil {
+		return v1.Descriptor{}, err
+	}
+	mt, payload, err := m.Payload()
+	if err != nil {
+		return v1.Descriptor{}, err
+	}
+	return v1.Descriptor{
+		MediaType: mt,
+		Digest:    tagDesc.Digest,
+		Size:      int64(len(payload)),
+	}, nil
 }
 
 // GetTag implements distribution.Reader.
@@ -190,7 +259,24 @@ func (a *namespaceAdapter) GetTag(ctx context.Context, repo string, tag string) 
 	if err != nil {
 		return nil, err
 	}
-	return a.GetManifest(ctx, repo, tagDesc.Digest)
+	ms, err := r.Manifests(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m, err := ms.Get(ctx, tagDesc.Digest)
+	if err != nil {
+		return nil, err
+	}
+	mt, payload, err := m.Payload()
+	if err != nil {
+		return nil, err
+	}
+	desc := v1.Descriptor{
+		MediaType: mt,
+		Digest:    tagDesc.Digest,
+		Size:      int64(len(payload)),
+	}
+	return distribution.NewBytesBlobReader(desc, payload), nil
 }
 
 // PushBlob implements distribution.Writer.
@@ -320,7 +406,8 @@ func (a *namespaceAdapter) DeleteBlob(ctx context.Context, repo string, dgst dig
 	return r.Blobs(ctx).Delete(ctx, dgst)
 }
 
-// DeleteManifest implements distribution.Deleter.
+// DeleteManifest implements distribution.Deleter, deleting the manifest and
+// untagging any tags referencing it.
 func (a *namespaceAdapter) DeleteManifest(ctx context.Context, repo string, dgst digest.Digest) error {
 	r, err := a.repository(ctx, repo)
 	if err != nil {
@@ -330,7 +417,34 @@ func (a *namespaceAdapter) DeleteManifest(ctx context.Context, repo string, dgst
 	if err != nil {
 		return err
 	}
-	return ms.Delete(ctx, dgst)
+	if err := ms.Delete(ctx, dgst); err != nil {
+		return err
+	}
+
+	tagService := r.Tags(ctx)
+	referencedTags, err := tagService.Lookup(ctx, v1.Descriptor{Digest: dgst})
+	if err != nil {
+		return err
+	}
+
+	var (
+		errs []error
+		mu   sync.Mutex
+	)
+	var g errgroup.Group
+	g.SetLimit(DefaultConcurrencyLimit)
+	for _, tag := range referencedTags {
+		g.Go(func() error {
+			if err := tagService.Untag(ctx, tag); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return errors.Join(errs...)
 }
 
 // DeleteTag implements distribution.Deleter.
@@ -350,37 +464,29 @@ func (a *namespaceAdapter) Tags(ctx context.Context, repo string, params *distri
 			yield("", err)
 			return
 		}
-		tags, err := r.Tags(ctx).All(ctx)
-		if err != nil {
+
+		var startAfter string
+		listLimit := -1
+		if params != nil {
+			startAfter = params.StartAfter
+			if params.Limit > 0 {
+				listLimit = params.Limit
+			}
+		}
+
+		tags, err := r.Tags(ctx).List(ctx, listLimit, startAfter)
+		if err != nil && !errors.Is(err, io.EOF) {
 			yield("", err)
 			return
 		}
-		sort.Strings(tags)
 
-		var startAfter string
-		var limit int
-		if params != nil {
-			startAfter = params.StartAfter
-			limit = params.Limit
+		if listLimit < 0 && startAfter == "" {
+			sort.Strings(tags)
 		}
-
-		start := 0
-		if startAfter != "" {
-			start = sort.SearchStrings(tags, startAfter)
-			if start < len(tags) && tags[start] == startAfter {
-				start++
-			}
-		}
-
-		count := 0
-		for _, tag := range tags[start:] {
-			if limit > 0 && count >= limit {
-				return
-			}
+		for _, tag := range tags {
 			if !yield(tag, nil) {
 				return
 			}
-			count++
 		}
 	}
 }
@@ -422,25 +528,13 @@ func (a *namespaceAdapter) Repositories(ctx context.Context, params *distributio
 	}
 }
 
-// RedirectBlob implements distribution.BlobRedirecter when the underlying
-// Namespace is a *storage.registry with redirect enabled.
-func (a *namespaceAdapter) RedirectBlob(r *http.Request, _ string, desc v1.Descriptor) (string, error) {
-	if a.reg == nil || a.reg.blobServer == nil || !a.reg.blobServer.redirect {
-		return "", nil
-	}
-	p, err := a.reg.blobServer.pathFn(desc.Digest)
-	if err != nil {
-		return "", err
-	}
-	return a.reg.blobServer.driver.RedirectURL(r, p)
-}
-
 type seekableBlobReader struct {
 	io.ReadSeekCloser
 	desc v1.Descriptor
 }
 
 func (r *seekableBlobReader) Descriptor() v1.Descriptor { return r.desc }
+func (r *seekableBlobReader) Unwrap() io.ReadSeekCloser { return r.ReadSeekCloser }
 
 type limitedBlobReader struct {
 	r      io.Reader

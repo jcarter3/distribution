@@ -3,11 +3,11 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 
+	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 )
@@ -33,7 +33,7 @@ type catalogAPIResponse struct {
 }
 
 func (ch *catalogHandler) GetCatalog(w http.ResponseWriter, r *http.Request) {
-	moreEntries := true
+	moreEntries := false
 
 	q := r.URL.Query()
 	lastEntry := q.Get("last")
@@ -63,31 +63,36 @@ func (ch *catalogHandler) GetCatalog(w http.ResponseWriter, r *http.Request) {
 		entries = maximumConfiguredEntries
 	}
 
-	repos := make([]string, entries)
-	filled := 0
+	repos := make([]string, 0, entries)
 
-	// entries is guaranteed to be >= 0 and < maximumConfiguredEntries
-	if entries == 0 {
-		moreEntries = false
-	} else {
-		returnedRepositories, err := ch.App.registry.Repositories(ch.Context, repos, lastEntry)
-		if err != nil {
-			_, pathNotFound := err.(driver.PathNotFoundError)
-			if err != io.EOF && !pathNotFound {
-				ch.Errors = append(ch.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-				return
-			}
-			// err is either io.EOF or not PathNotFoundError
-			moreEntries = false
+	// entries is guaranteed to be >= 0 and <= maximumConfiguredEntries
+	if entries > 0 {
+		params := &distribution.ListParams{
+			StartAfter: lastEntry,
+			// Request one extra entry to detect whether more pages exist.
+			Limit: entries + 1,
 		}
-		filled = returnedRepositories
+		for repo, err := range ch.App.flatRegistry.Repositories(ch.Context, params) {
+			if err != nil {
+				if _, pathNotFound := err.(driver.PathNotFoundError); !pathNotFound {
+					ch.Errors = append(ch.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+					return
+				}
+				break
+			}
+			if len(repos) == entries {
+				moreEntries = true
+				break
+			}
+			repos = append(repos, repo)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 
 	// Add a link header if there are more entries to retrieve
 	if moreEntries {
-		lastEntry = repos[filled-1]
+		lastEntry = repos[len(repos)-1]
 		urlStr, err := createLinkEntry(r.URL.String(), entries, lastEntry)
 		if err != nil {
 			ch.Errors = append(ch.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
@@ -98,7 +103,7 @@ func (ch *catalogHandler) GetCatalog(w http.ResponseWriter, r *http.Request) {
 
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(catalogAPIResponse{
-		Repositories: repos[0:filled],
+		Repositories: repos,
 	}); err != nil {
 		ch.Errors = append(ch.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 		return

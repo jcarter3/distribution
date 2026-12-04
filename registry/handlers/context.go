@@ -8,9 +8,11 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
+	"github.com/distribution/distribution/v3/notifications"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
 	"github.com/distribution/distribution/v3/registry/auth"
+	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -22,8 +24,11 @@ type Context struct {
 	*App
 	context.Context
 
-	// Repository is the repository for the current request. All requests
-	// should be scoped to a single repository. This field may be nil.
+	// RepoName is the validated repository name for the current request.
+	RepoName reference.Named
+
+	// Repository is the legacy per-request repository handle, populated only
+	// when pull-through proxy or legacy repository middleware is configured.
 	Repository distribution.Repository
 
 	// RepositoryRemover provides method to delete a repository
@@ -39,6 +44,13 @@ type Context struct {
 	// TODO(stevvooe): The goal is too completely factor this context and
 	// dispatching out of the web application. Ideally, we should lean on
 	// context.Context for injection of these resources.
+}
+
+func (ctx *Context) notify(r *http.Request) notifications.Listener {
+	if ctx.events.sink == nil {
+		return nil
+	}
+	return ctx.eventBridge(ctx, r)
 }
 
 func (ctx *Context) getURLBuilder(r *http.Request) *v2.URLBuilder {

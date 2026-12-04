@@ -36,11 +36,12 @@ func TestAppDispatcher(t *testing.T) {
 		t.Fatalf("error creating registry: %v", err)
 	}
 	app := &App{
-		Config:   &configuration.Configuration{},
-		Context:  ctx,
-		router:   v2.Router(),
-		driver:   driver,
-		registry: registry,
+		Config:       &configuration.Configuration{},
+		Context:      ctx,
+		router:       v2.Router(),
+		driver:       driver,
+		registry:     registry,
+		flatRegistry: storage.AdaptNamespace(registry),
 	}
 	server := httptest.NewServer(app)
 	defer server.Close()
@@ -54,8 +55,8 @@ func TestAppDispatcher(t *testing.T) {
 	varCheckingDispatcher := func(expectedVars map[string]string) dispatchFunc {
 		return func(ctx *Context, r *http.Request, w http.ResponseWriter) {
 			// Always checks the same name context
-			if ctx.Repository.Named().Name() != getName(ctx) {
-				t.Fatalf("unexpected name: %q != %q", ctx.Repository.Named().Name(), "foo/bar")
+			if ctx.RepoName.Name() != getName(ctx) {
+				t.Fatalf("unexpected name: %q != %q", ctx.RepoName.Name(), "foo/bar")
 			}
 
 			// Check that we have all that is expected
