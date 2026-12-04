@@ -3,9 +3,9 @@ package storage
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
 	"github.com/opencontainers/go-digest"
@@ -23,7 +23,7 @@ type manifestListHandler struct {
 var _ ManifestHandler = &manifestListHandler{}
 
 func (ms *manifestListHandler) Unmarshal(ctx context.Context, dgst digest.Digest, content []byte) (distribution.Manifest, error) {
-	dcontext.GetLogger(ms.ctx).Debug("(*manifestListHandler).Unmarshal")
+	slog.DebugContext(ms.ctx, "(*manifestListHandler).Unmarshal")
 
 	m := &manifestlist.DeserializedManifestList{}
 	if err := m.UnmarshalJSON(content); err != nil {
@@ -34,7 +34,7 @@ func (ms *manifestListHandler) Unmarshal(ctx context.Context, dgst digest.Digest
 }
 
 func (ms *manifestListHandler) Put(ctx context.Context, manifestList distribution.Manifest, skipDependencyVerification bool) (digest.Digest, error) {
-	dcontext.GetLogger(ms.ctx).Debug("(*manifestListHandler).Put")
+	slog.DebugContext(ms.ctx, "(*manifestListHandler).Put")
 
 	var schemaVersion int
 	switch m := manifestList.(type) {
@@ -62,7 +62,7 @@ func (ms *manifestListHandler) Put(ctx context.Context, manifestList distributio
 
 	revision, err := ms.blobStore.Put(ctx, mt, payload)
 	if err != nil {
-		dcontext.GetLogger(ctx).Errorf("error putting payload into blobstore: %v", err)
+		slog.ErrorContext(ctx, "error putting payload into blobstore", "error", err)
 		return "", err
 	}
 

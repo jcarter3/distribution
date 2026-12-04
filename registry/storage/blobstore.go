@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"path"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -75,7 +75,7 @@ func (bs *blobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.De
 	fi, err := bs.driver.Stat(ctx, bp)
 	if err != nil {
 		if _, ok := err.(driver.PathNotFoundError); !ok {
-			dcontext.GetLogger(ctx).Warnf("blobStore: stat %s before put: %v (writing anyway)", dgst, err)
+			slog.WarnContext(ctx, "blobStore: stat before put failed, writing anyway", "digest", dgst, "error", err)
 		}
 	}
 	if err == nil && !fi.IsDir() {
@@ -139,7 +139,7 @@ func (bs *blobStore) path(dgst digest.Digest) (string, error) {
 func (bs *blobStore) link(ctx context.Context, path string, dgst digest.Digest) error {
 	err := bs.driver.PutContent(ctx, path, []byte(dgst))
 	if err != nil {
-		dcontext.GetLogger(ctx).Warnf("failed to link blob %s at path %s: %v", dgst, path, err)
+		slog.WarnContext(ctx, "failed to link blob", "digest", dgst, "path", path, "error", err)
 	}
 	return err
 }
@@ -190,7 +190,7 @@ func (bs *blobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.Descrip
 		// NOTE(stevvooe): This represents a corruption situation. Somehow, we
 		// calculated a blob path and then detected a directory. We log the
 		// error and then error on the side of not knowing about the blob.
-		dcontext.GetLogger(ctx).Warnf("blob path should not be a directory: %q", path)
+		slog.WarnContext(ctx, "blob path should not be a directory", "path", path)
 		return v1.Descriptor{}, distribution.ErrBlobUnknown
 	}
 

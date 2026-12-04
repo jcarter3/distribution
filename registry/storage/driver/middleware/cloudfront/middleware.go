@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,16 +15,14 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/cloudfront/sign"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	storagemiddleware "github.com/distribution/distribution/v3/registry/storage/driver/middleware"
-	"github.com/sirupsen/logrus"
 )
 
 // init registers the cloudfront layerHandler backend.
 func init() {
 	if err := storagemiddleware.Register("cloudfront", newCloudFrontStorageMiddleware); err != nil {
-		logrus.Errorf("failed to register cloudfront middleware: %v", err)
+		slog.Error("failed to register cloudfront middleware", "error", err)
 	}
 }
 
@@ -133,7 +132,7 @@ func newCloudFrontStorageMiddleware(ctx context.Context, storageDriver storagedr
 	// #2447 introduced a typo. Support it for backward compatibility.
 	if _, ok := options["updatefrenquency"]; ok {
 		options["updatefrequency"] = options["updatefrenquency"]
-		dcontext.GetLogger(context.Background()).Warn("cloudfront updatefrenquency is deprecated. Please use updatefrequency")
+		slog.WarnContext(ctx, "cloudfront updatefrenquency is deprecated. Please use updatefrequency")
 	}
 	if u, ok := options["updatefrequency"]; ok {
 		switch u := u.(type) {
@@ -216,7 +215,7 @@ func (lh *cloudFrontStorageMiddleware) RedirectURL(r *http.Request, path string)
 	// TODO(endophage): currently only supports S3
 	keyer, ok := lh.StorageDriver.(S3BucketKeyer)
 	if !ok {
-		dcontext.GetLogger(r.Context()).Warn("the CloudFront middleware does not support this backend storage driver")
+		slog.WarnContext(r.Context(), "the CloudFront middleware does not support this backend storage driver")
 		return lh.StorageDriver.RedirectURL(r, path)
 	}
 

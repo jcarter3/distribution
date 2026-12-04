@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/auth"
 
 	"golang.org/x/crypto/bcrypt"
@@ -52,11 +52,10 @@ func (htpasswd *htpasswd) authenticateUser(ctx context.Context, username string,
 	}
 
 	if err := bcrypt.CompareHashAndPassword(credentials, []byte(password)); err != nil {
-		logger := dcontext.GetLogger(ctx).WithError(err).WithField("username", username)
 		if !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
-			logger.Error("error authenticating user")
+			slog.ErrorContext(ctx, "error authenticating user", "error", err, "username", username)
 		} else {
-			logger.Info("user failed to authenticate")
+			slog.InfoContext(ctx, "user failed to authenticate", "error", err, "username", username)
 		}
 		// Always return a generic "ErrAuthenticationFailure", not the underlying error.
 		return auth.ErrAuthenticationFailure

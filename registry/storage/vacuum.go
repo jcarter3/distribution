@@ -2,9 +2,9 @@ package storage
 
 import (
 	"context"
+	"log/slog"
 	"path"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/opencontainers/go-digest"
 )
@@ -40,7 +40,7 @@ func (v Vacuum) RemoveBlob(dgst string) error {
 		return err
 	}
 
-	dcontext.GetLogger(v.ctx).Infof("Deleting blob: %s", blobPath)
+	slog.InfoContext(v.ctx, "deleting blob", "path", blobPath)
 
 	err = v.driver.Delete(v.ctx, blobPath)
 	if err != nil {
@@ -69,7 +69,7 @@ func (v Vacuum) RemoveManifest(name string, dgst digest.Digest, tags []string) e
 				return err
 			}
 		}
-		dcontext.GetLogger(v.ctx).Infof("deleting manifest tag reference: %s", tagsPath)
+		slog.InfoContext(v.ctx, "deleting manifest tag reference", "path", tagsPath)
 		err = v.driver.Delete(v.ctx, tagsPath)
 		if err != nil {
 			return err
@@ -80,7 +80,7 @@ func (v Vacuum) RemoveManifest(name string, dgst digest.Digest, tags []string) e
 	if err != nil {
 		return err
 	}
-	dcontext.GetLogger(v.ctx).Infof("deleting manifest: %s", manifestPath)
+	slog.InfoContext(v.ctx, "deleting manifest", "path", manifestPath)
 	return v.driver.Delete(v.ctx, manifestPath)
 }
 
@@ -92,7 +92,7 @@ func (v Vacuum) RemoveRepository(repoName string) error {
 		return err
 	}
 	repoManifestDir := path.Join(rootForRepository, repoName, "_manifests")
-	dcontext.GetLogger(v.ctx).Infof("Deleting repo: %s", repoManifestDir)
+	slog.InfoContext(v.ctx, "deleting repo", "path", repoManifestDir)
 	err = v.driver.Delete(v.ctx, repoManifestDir)
 	if err != nil {
 		if _, ok := err.(driver.PathNotFoundError); !ok {
@@ -100,7 +100,7 @@ func (v Vacuum) RemoveRepository(repoName string) error {
 		}
 	}
 	repoLayerDir := path.Join(rootForRepository, repoName, "_layers")
-	dcontext.GetLogger(v.ctx).Infof("Deleting repo: %s", repoLayerDir)
+	slog.InfoContext(v.ctx, "deleting repo", "path", repoLayerDir)
 	err = v.driver.Delete(v.ctx, repoLayerDir)
 	if err != nil {
 		if _, ok := err.(driver.PathNotFoundError); !ok {
@@ -109,7 +109,7 @@ func (v Vacuum) RemoveRepository(repoName string) error {
 	}
 
 	repoUploadDir := path.Join(rootForRepository, repoName, "_uploads")
-	dcontext.GetLogger(v.ctx).Infof("Deleting repo: %s", repoUploadDir)
+	slog.InfoContext(v.ctx, "deleting repo", "path", repoUploadDir)
 	err = v.driver.Delete(v.ctx, repoUploadDir)
 	if err != nil {
 		if _, ok := err.(driver.PathNotFoundError); !ok {
@@ -126,7 +126,7 @@ func (v Vacuum) RemoveLayer(repoName string, dgst digest.Digest) error {
 	if err != nil {
 		return err
 	}
-	dcontext.GetLogger(v.ctx).Infof("Deleting layer link path: %s", layerLinkPath)
+	slog.InfoContext(v.ctx, "deleting layer link path", "path", layerLinkPath)
 	err = v.driver.Delete(v.ctx, layerLinkPath)
 	if err != nil {
 		return err

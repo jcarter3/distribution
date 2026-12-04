@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"expvar"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/big"
 	"net"
@@ -45,7 +46,6 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
-	"github.com/sirupsen/logrus"
 )
 
 // randomSecretSize is the number of random bytes to generate if no secret
@@ -159,7 +159,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 
-	app.purgerDone = startUploadPurger(app, app.driver, dcontext.GetLogger(app), purgeConfig)
+	app.purgerDone = startUploadPurger(app, app.driver, purgeConfig)
 
 	app.driver, err = applyStorageMiddleware(app, app.driver, config.Middleware["storage"])
 	if err != nil {
@@ -227,7 +227,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 	if redirectDisabled {
-		dcontext.GetLogger(app).Infof("backend redirection disabled")
+		slog.InfoContext(app, "backend redirection disabled")
 	} else {
 		options = append(options, storage.EnableRedirect)
 	}
@@ -276,7 +276,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			}
 			fallthrough
 		case "none":
-			dcontext.GetLogger(app).Warn("Image index completeness validation has been disabled, which is an experimental option because other container tooling might expect all image indexes to be complete")
+			slog.WarnContext(app, "Image index completeness validation has been disabled, which is an experimental option because other container tooling might expect all image indexes to be complete")
 		case "all":
 			fallthrough
 		default:
@@ -298,7 +298,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 				panic("redis configuration required to use for layerinfo cache")
 			}
 			if _, ok := cc["blobdescriptorsize"]; ok {
-				dcontext.GetLogger(app).Warnf("blobdescriptorsize parameter is not supported with redis cache")
+				slog.WarnContext(app, "blobdescriptorsize parameter is not supported with redis cache")
 			}
 			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
 			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
@@ -306,7 +306,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			if err != nil {
 				panic("could not create registry: " + err.Error())
 			}
-			dcontext.GetLogger(app).Infof("using redis blob descriptor cache")
+			slog.InfoContext(app, "using redis blob descriptor cache")
 		case "inmemory":
 			blobDescriptorSize := memorycache.DefaultSize
 			configuredSize, ok := cc["blobdescriptorsize"]
@@ -324,10 +324,10 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			if err != nil {
 				panic("could not create registry: " + err.Error())
 			}
-			dcontext.GetLogger(app).Infof("using inmemory blob descriptor cache")
+			slog.InfoContext(app, "using inmemory blob descriptor cache")
 		default:
 			if v != "" {
-				dcontext.GetLogger(app).Warnf("unknown cache type %q, caching disabled", config.Storage["cache"])
+				slog.WarnContext(app, "unknown cache type, caching disabled", "cache", config.Storage["cache"])
 			}
 		}
 	}
@@ -353,7 +353,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			panic(fmt.Sprintf("unable to configure authorization (%s): %v", authType, err))
 		}
 		app.accessController = accessController
-		dcontext.GetLogger(app).Debugf("configured %q access controller", authType)
+		slog.DebugContext(app, "configured access controller", "auth_type", authType)
 	}
 
 	// configure as a pull through cache
@@ -363,12 +363,12 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			panic(err.Error())
 		}
 		app.isCache = true
-		dcontext.GetLogger(app).Info("Registry configured as a proxy cache to ", config.Proxy.RemoteURL)
+		slog.InfoContext(app, "Registry configured as a proxy cache", "remote_url", config.Proxy.RemoteURL)
 	}
 	var ok bool
 	app.repoRemover, ok = app.registry.(distribution.RepositoryRemover)
 	if !ok {
-		dcontext.GetLogger(app).Warnf("Registry does not implement RepositoryRemover. Will not be able to delete repos and tags")
+		slog.WarnContext(app, "Registry does not implement RepositoryRemover. Will not be able to delete repos and tags")
 	}
 
 	return app
@@ -402,7 +402,7 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 				err = nil // pass this through, backend is responding, but this path doesn't exist.
 			}
 			if err != nil {
-				dcontext.GetLogger(ctx).Errorf("storage driver health check: %v", err)
+				slog.ErrorContext(ctx, "storage driver health check", "error", err)
 			}
 			return err
 		})
@@ -417,7 +417,7 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 		if interval == 0 {
 			interval = defaultCheckInterval
 		}
-		dcontext.GetLogger(app).Infof("configuring file health check path=%s, interval=%d", fileChecker.File, interval/time.Second)
+		slog.InfoContext(app, "configuring file health check", "path", fileChecker.File, "interval_sec", interval/time.Second)
 		u := health.NewStatusUpdater()
 		healthRegistry.Register(fileChecker.File, u)
 		go health.Poll(app, u, checks.FileChecker(fileChecker.File), interval)
@@ -436,7 +436,7 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 
 		checker := checks.HTTPChecker(httpChecker.URI, statusCode, httpChecker.Timeout, httpChecker.Headers)
 
-		dcontext.GetLogger(app).Infof("configuring HTTP health check uri=%s, interval=%d, threshold=%d", httpChecker.URI, interval/time.Second, httpChecker.Threshold)
+		slog.InfoContext(app, "configuring HTTP health check", "uri", httpChecker.URI, "interval_sec", interval/time.Second, "threshold", httpChecker.Threshold)
 		updater := health.NewThresholdStatusUpdater(httpChecker.Threshold)
 		healthRegistry.Register(httpChecker.URI, updater)
 		go health.Poll(app, updater, checker, interval)
@@ -450,7 +450,7 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 
 		checker := checks.TCPChecker(tcpChecker.Addr, tcpChecker.Timeout)
 
-		dcontext.GetLogger(app).Infof("configuring TCP health check addr=%s, interval=%d, threshold=%d", tcpChecker.Addr, interval/time.Second, tcpChecker.Threshold)
+		slog.InfoContext(app, "configuring TCP health check", "addr", tcpChecker.Addr, "interval_sec", interval/time.Second, "threshold", tcpChecker.Threshold)
 		updater := health.NewThresholdStatusUpdater(tcpChecker.Threshold)
 		healthRegistry.Register(tcpChecker.Addr, updater)
 		go health.Poll(app, updater, checker, interval)
@@ -502,11 +502,11 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 	var sinks []events.Sink
 	for _, endpoint := range configuration.Notifications.Endpoints {
 		if endpoint.Disabled {
-			dcontext.GetLogger(app).Infof("endpoint %s disabled, skipping", endpoint.Name)
+			slog.InfoContext(app, "endpoint disabled, skipping", "endpoint", endpoint.Name)
 			continue
 		}
 
-		dcontext.GetLogger(app).Infof("configuring endpoint %v (%v), timeout=%s, headers=%v", endpoint.Name, endpoint.URL, endpoint.Timeout, endpoint.Headers)
+		slog.InfoContext(app, "configuring endpoint", "endpoint", endpoint.Name, "url", endpoint.URL, "timeout", endpoint.Timeout, "headers", endpoint.Headers)
 		endpoint := notifications.NewEndpoint(endpoint.Name, endpoint.URL, notifications.EndpointConfig{
 			Timeout:           endpoint.Timeout,
 			Threshold:         endpoint.Threshold,
@@ -549,7 +549,7 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 
 func (app *App) configureRedis(cfg *configuration.Configuration) {
 	if len(cfg.Redis.Options.Addrs) == 0 {
-		dcontext.GetLogger(app).Infof("redis not configured")
+		slog.InfoContext(app, "redis not configured")
 		return
 	}
 
@@ -590,7 +590,7 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 	// redis TLS config
 	if cfg.Redis.TLS.Certificate != "" || cfg.Redis.TLS.Key != "" || len(cfg.Redis.TLS.RootCAs) != 0 {
 		if (cfg.Redis.TLS.Certificate == "") != (cfg.Redis.TLS.Key == "") {
-			dcontext.GetLogger(app).Warn("redis TLS client certificate configuration is incomplete; both redis.tls.certificate and redis.tls.key must be set to enable mTLS, continuing without client certificates")
+			slog.WarnContext(app, "redis TLS client certificate configuration is incomplete; both redis.tls.certificate and redis.tls.key must be set to enable mTLS, continuing without client certificates")
 		}
 
 		var err error
@@ -607,12 +607,12 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 			for _, ca := range cfg.Redis.TLS.RootCAs {
 				caPem, err := os.ReadFile(ca)
 				if err != nil {
-					dcontext.GetLogger(app).Errorf("failed reading redis client CA: %v", err)
+					slog.ErrorContext(app, "failed reading redis client CA", "error", err)
 					return
 				}
 
 				if ok := pool.AppendCertsFromPEM(caPem); !ok {
-					dcontext.GetLogger(app).Error("could not add CA to pool")
+					slog.ErrorContext(app, "could not add CA to pool")
 					return
 				}
 			}
@@ -625,7 +625,7 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 
 	// Enable metrics instrumentation.
 	if err := redisotel.InstrumentMetrics(app.redis); err != nil {
-		dcontext.GetLogger(app).Errorf("failed to instrument metrics on redis: %v", err)
+		slog.ErrorContext(app, "failed to instrument metrics on redis", "error", err)
 	}
 
 	// setup expvar
@@ -653,21 +653,11 @@ func (app *App) createPool(cfg redis.UniversalOptions) redis.UniversalClient {
 
 // configureLogHook prepares logging hook parameters.
 func (app *App) configureLogHook(configuration *configuration.Configuration) {
-	entry, ok := dcontext.GetLogger(app).(*logrus.Entry)
-	if !ok {
-		// somehow, we are not using logrus
-		return
-	}
-
-	logger := entry.Logger
-
 	for _, configHook := range configuration.Log.Hooks {
 		if !configHook.Disabled {
 			switch configHook.Type {
 			case "mail":
-				hook := &logHook{}
-				hook.LevelsParam = configHook.Levels
-				hook.Mail = &mailer{
+				m := &mailer{
 					Addr:     configHook.MailOptions.SMTP.Addr,
 					Username: configHook.MailOptions.SMTP.Username,
 					Password: configHook.MailOptions.SMTP.Password,
@@ -675,7 +665,7 @@ func (app *App) configureLogHook(configuration *configuration.Configuration) {
 					From:     configHook.MailOptions.From,
 					To:       configHook.MailOptions.To,
 				}
-				logger.Hooks.Add(hook)
+				dcontext.SetDefaultHandler(newMailHookHandler(dcontext.DefaultHandler(), configHook.Levels, m))
 			default:
 			}
 		}
@@ -691,7 +681,7 @@ func (app *App) configureSecret(configuration *configuration.Configuration) {
 			panic(fmt.Sprintf("could not generate random bytes for HTTP secret: %v", err))
 		}
 		configuration.HTTP.Secret = string(secretBytes[:])
-		dcontext.GetLogger(app).Warn("No HTTP secret provided - generated random secret. This may cause problems with uploads if multiple registries are behind a load-balancer. To provide a shared secret, fill in http.secret in the configuration file or set the REGISTRY_HTTP_SECRET environment variable.")
+		slog.WarnContext(app, "No HTTP secret provided - generated random secret. This may cause problems with uploads if multiple registries are behind a load-balancer. To provide a shared secret, fill in http.secret in the configuration file or set the REGISTRY_HTTP_SECRET environment variable.")
 	}
 }
 
@@ -700,7 +690,6 @@ func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ctx = dcontext.WithRequest(ctx, r)
 	ctx, w = dcontext.WithResponseWriter(ctx, w)
-	ctx = dcontext.WithLogger(ctx, dcontext.GetRequestLogger(ctx))
 	r = r.WithContext(ctx)
 
 	// Set a header with the Docker Distribution API Version for all responses.
@@ -740,17 +729,16 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				_ = errcode.ServeJSON(w, context.Errors)
 				app.logError(context, context.Errors)
 			} else if status, ok := context.Value("http.response.status").(int); ok && status >= 200 && status <= 399 {
-				dcontext.GetResponseLogger(context).Infof("response completed")
+				if slog.Default().Enabled(context, slog.LevelInfo) {
+					slog.InfoContext(context, "response completed", dcontext.ResponseAttrs(context)...)
+				}
 			}
 		}()
 
 		if err := app.authorized(w, r, context); err != nil {
-			dcontext.GetLogger(context).Warnf("error authorizing context: %v", err)
+			slog.WarnContext(context, "error authorizing context", "error", err)
 			return
 		}
-
-		// Add username to request logging
-		context.Context = dcontext.WithLogger(context.Context, dcontext.GetLogger(context.Context, userNameKey))
 
 		// sync up context on the request.
 		r = r.WithContext(context)
@@ -758,7 +746,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 		if app.nameRequired(r) {
 			nameRef, err := reference.WithName(getName(context))
 			if err != nil {
-				dcontext.GetLogger(context).Errorf("error parsing reference from context: %v", err)
+				slog.ErrorContext(context, "error parsing reference from context", "error", err)
 				context.Errors = append(context.Errors, errcode.ErrorCodeNameInvalid.WithDetail(distribution.ErrRepositoryNameInvalid{
 					Name:   getName(context),
 					Reason: err,
@@ -767,7 +755,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			}
 			repository, err := app.registry.Repository(context, nameRef)
 			if err != nil {
-				dcontext.GetLogger(context).Errorf("error resolving repository: %v", err)
+				slog.ErrorContext(context, "error resolving repository", "error", err)
 
 				switch err := err.(type) {
 				case distribution.ErrRepositoryUnknown:
@@ -795,7 +783,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 
 			context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
 			if err != nil {
-				dcontext.GetLogger(context).Errorf("error initializing repository middleware: %v", err)
+				slog.ErrorContext(context, "error initializing repository middleware", "error", err)
 				context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 				return
 			}
@@ -805,41 +793,23 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 	})
 }
 
-type errCodeKey struct{}
-
-func (errCodeKey) String() string { return "err.code" }
-
-type errMessageKey struct{}
-
-func (errMessageKey) String() string { return "err.message" }
-
-type errDetailKey struct{}
-
-func (errDetailKey) String() string { return "err.detail" }
-
 func (app *App) logError(ctx context.Context, errors errcode.Errors) {
+	respAttrs := dcontext.ResponseAttrs(ctx)
 	for _, e1 := range errors {
-		var c context.Context
+		attrs := make([]any, 0, len(respAttrs)+6)
+		attrs = append(attrs, respAttrs...)
 
 		switch e := e1.(type) {
 		case errcode.Error:
-			c = context.WithValue(ctx, errCodeKey{}, e.Code)
-			c = context.WithValue(c, errMessageKey{}, e.Message)
-			c = context.WithValue(c, errDetailKey{}, e.Detail)
+			attrs = append(attrs, "err.code", e.Code, "err.message", e.Message, "err.detail", e.Detail)
 		case errcode.ErrorCode:
-			c = context.WithValue(ctx, errCodeKey{}, e)
-			c = context.WithValue(c, errMessageKey{}, e.Message())
+			attrs = append(attrs, "err.code", e, "err.message", e.Message())
 		default:
 			// just normal go 'error'
-			c = context.WithValue(ctx, errCodeKey{}, errcode.ErrorCodeUnknown)
-			c = context.WithValue(c, errMessageKey{}, e.Error())
+			attrs = append(attrs, "err.code", errcode.ErrorCodeUnknown, "err.message", e.Error())
 		}
 
-		c = dcontext.WithLogger(c, dcontext.GetLogger(c,
-			errCodeKey{},
-			errMessageKey{},
-			errDetailKey{}))
-		dcontext.GetResponseLogger(c).Errorf("response completed with error")
+		slog.ErrorContext(ctx, "response completed with error", attrs...)
 	}
 }
 
@@ -848,11 +818,6 @@ func (app *App) logError(ctx context.Context, errors errcode.Errors) {
 func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 	ctx := r.Context()
 	ctx = dcontext.WithVars(ctx, r)
-	ctx = dcontext.WithLogger(ctx, dcontext.GetLogger(ctx,
-		"vars.name",
-		"vars.reference",
-		"vars.digest",
-		"vars.uuid"))
 
 	return &Context{
 		App:     app,
@@ -864,7 +829,7 @@ func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 // repository. If it succeeds, the context may access the requested
 // repository. An error will be returned if access is not available.
 func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Context) error {
-	dcontext.GetLogger(context).Debug("authorizing request")
+	slog.DebugContext(context, "authorizing request")
 	repo := getName(context)
 
 	if app.accessController == nil {
@@ -890,7 +855,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 			// that mistake elsewhere in the code, allowing any operation to
 			// proceed.
 			if err := errcode.ServeJSON(w, errcode.ErrorCodeUnauthorized); err != nil {
-				dcontext.GetLogger(context).Errorf("error serving error json: %v (from %v)", err, context.Errors)
+				slog.ErrorContext(context, "error serving error json", "error", err, "from", context.Errors)
 			}
 			return fmt.Errorf("forbidden: no repository name")
 		}
@@ -905,14 +870,14 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 			err.SetHeaders(r, w)
 
 			if err := errcode.ServeJSON(w, errcode.ErrorCodeUnauthorized.WithDetail(accessRecords)); err != nil {
-				dcontext.GetLogger(context).Errorf("error serving error json: %v (from %v)", err, context.Errors)
+				slog.ErrorContext(context, "error serving error json", "error", err, "from", context.Errors)
 			}
 		default:
 			// This condition is a potential security problem either in
 			// the configuration or whatever is backing the access
 			// controller. Just return a bad request with no information
 			// to avoid exposure. The request should not proceed.
-			dcontext.GetLogger(context).Errorf("error checking authorization: %v", err)
+			slog.ErrorContext(context, "error checking authorization", "error", err)
 			w.WriteHeader(http.StatusBadRequest)
 		}
 
@@ -925,7 +890,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 	ctx := withUser(context.Context, grant.User)
 	ctx = withResources(ctx, grant.Resources)
 
-	dcontext.GetLogger(ctx, userNameKey).Info("authorized request")
+	slog.InfoContext(ctx, "authorized request")
 	// TODO(stevvooe): This pattern needs to be cleaned up a bit. One context
 	// should be replaced by another, rather than replacing the context on a
 	// mutable object.
@@ -1073,7 +1038,7 @@ func badPurgeUploadConfig(reason string) {
 
 // startUploadPurger schedules a goroutine which will periodically
 // check upload directories for old files and delete them
-func startUploadPurger(ctx context.Context, storageDriver storagedriver.StorageDriver, log dcontext.Logger, config map[any]any) <-chan struct{} {
+func startUploadPurger(ctx context.Context, storageDriver storagedriver.StorageDriver, config map[any]any) <-chan struct{} {
 	done := make(chan struct{})
 	if config["enabled"] == false {
 		close(done)
@@ -1128,12 +1093,12 @@ func startUploadPurger(ctx context.Context, storageDriver storagedriver.StorageD
 
 		randInt, err := rand.Int(rand.Reader, new(big.Int).SetInt64(math.MaxInt64))
 		if err != nil {
-			log.Infof("Failed to generate random jitter: %v", err)
+			slog.InfoContext(ctx, "Failed to generate random jitter", "error", err)
 			// sleep 30min for failure case
 			randInt = big.NewInt(30)
 		}
 		jitter := time.Duration(randInt.Int64()%60) * time.Minute
-		log.Infof("Starting upload purge in %s", jitter)
+		slog.InfoContext(ctx, "Starting upload purge", "delay", jitter)
 
 		select {
 		case <-time.After(jitter):
@@ -1146,7 +1111,7 @@ func startUploadPurger(ctx context.Context, storageDriver storagedriver.StorageD
 
 		for {
 			storage.PurgeUploads(ctx, storageDriver, time.Now().Add(-purgeAgeDuration), !dryRunBool)
-			log.Infof("Starting upload purge in %s", intervalDuration)
+			slog.InfoContext(ctx, "Starting upload purge", "delay", intervalDuration)
 
 			select {
 			case <-ticker.C:

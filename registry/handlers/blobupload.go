@@ -2,12 +2,12 @@ package handlers
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
@@ -267,7 +267,7 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 			case distribution.ErrBlobInvalidLength, distribution.ErrBlobDigestUnsupported:
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
 			default:
-				dcontext.GetLogger(buh).Errorf("unknown error completing upload: %v", err)
+				slog.ErrorContext(buh, "unknown error completing upload", "error", err)
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 			}
 
@@ -276,7 +276,7 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 		// Clean up the backend blob data if there was an error.
 		if err := buh.Upload.Cancel(buh); err != nil {
 			// If the cleanup fails, all we can do is observe and report.
-			dcontext.GetLogger(buh).Errorf("error canceling upload after error: %v", err)
+			slog.ErrorContext(buh, "error canceling upload after error", "error", err)
 		}
 
 		return
@@ -297,7 +297,7 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 
 	w.Header().Set("Docker-Upload-UUID", buh.UUID)
 	if err := buh.Upload.Cancel(buh); err != nil {
-		dcontext.GetLogger(buh).Errorf("error encountered canceling upload: %v", err)
+		slog.ErrorContext(buh, "error encountered canceling upload", "error", err)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 	}
 
@@ -307,20 +307,20 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bool {
 	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.FormValue("_state"))
 	if err != nil {
-		dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
+		slog.InfoContext(ctx, "error resolving upload", "error", err)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
 		return false
 	}
 	buh.State = state
 
 	if state.Name != ctx.Repository.Named().Name() {
-		dcontext.GetLogger(ctx).Infof("mismatched repository name in upload state: %q != %q", state.Name, buh.Repository.Named().Name())
+		slog.InfoContext(ctx, "mismatched repository name in upload state", "state_name", state.Name, "repo", buh.Repository.Named().Name())
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
 		return false
 	}
 
 	if state.UUID != buh.UUID {
-		dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, buh.UUID)
+		slog.InfoContext(ctx, "mismatched uuid in upload state", "state_uuid", state.UUID, "uuid", buh.UUID)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
 		return false
 	}
@@ -328,7 +328,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 	blobs := ctx.Repository.Blobs(buh)
 	upload, err := blobs.Resume(buh, buh.UUID)
 	if err != nil {
-		dcontext.GetLogger(ctx).Errorf("error resolving upload: %v", err)
+		slog.ErrorContext(ctx, "error resolving upload", "error", err)
 		if err == distribution.ErrBlobUploadUnknown {
 			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
 			return false
@@ -340,7 +340,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 	buh.Upload = upload
 
 	if size := upload.Size(); size != buh.State.Offset {
-		dcontext.GetLogger(ctx).Errorf("upload resumed at wrong offset: %d != %d", size, buh.State.Offset)
+		slog.ErrorContext(ctx, "upload resumed at wrong offset", "size", size, "offset", buh.State.Offset)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeRangeInvalid.WithDetail(err))
 		_ = upload.Close()
 		return false
@@ -363,7 +363,7 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 
 	token, err := hmacKey(buh.Config.HTTP.Secret).packUploadState(buh.State)
 	if err != nil {
-		dcontext.GetLogger(buh).Infof("error building upload state token: %s", err)
+		slog.InfoContext(buh, "error building upload state token", "error", err)
 		return err
 	}
 
@@ -373,7 +373,7 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 			"_state": []string{token},
 		})
 	if err != nil {
-		dcontext.GetLogger(buh).Infof("error building upload url: %s", err)
+		slog.InfoContext(buh, "error building upload url", "error", err)
 		return err
 	}
 

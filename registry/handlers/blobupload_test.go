@@ -3,19 +3,18 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/distribution/distribution/v3/configuration"
-	"github.com/sirupsen/logrus"
+	"github.com/distribution/distribution/v3/internal/dcontext"
 )
 
 func BenchmarkBlobUploadPatch(b *testing.B) {
-	output := logrus.StandardLogger().Out
-	logrus.SetOutput(io.Discard)
-	b.Cleanup(func() { logrus.SetOutput(output) })
+	prev := dcontext.SetDefaultHandler(slog.DiscardHandler)
+	b.Cleanup(func() { dcontext.SetDefaultHandler(prev) })
 
 	config := &configuration.Configuration{
 		Storage: configuration.Storage{

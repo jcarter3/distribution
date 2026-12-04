@@ -1,13 +1,13 @@
 package proxy
 
 import (
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/distribution/distribution/v3/internal/client/auth"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 )
 
 type userpass struct {
@@ -57,7 +57,7 @@ func configureAuth(transport http.RoundTripper, username, password string, remot
 		}
 		if realm := trustedRealm(remote, c.Parameters["realm"]); realm != nil {
 			key := realm.String()
-			dcontext.GetLogger(dcontext.Background()).Infof("Discovered token authentication URL: %s", key)
+			slog.Info("discovered token authentication URL", "url", key)
 			creds[key] = upstreamCreds
 		}
 	}

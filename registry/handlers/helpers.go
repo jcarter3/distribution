@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 )
 
@@ -59,18 +59,18 @@ func copyFullPayload(ctx context.Context, responseWriter http.ResponseWriter, r 
 			// instead of showing 0 for the HTTP status.
 			responseWriter.WriteHeader(499)
 
-			dcontext.GetLoggerWithFields(ctx, map[any]any{
-				"error":         err,
-				"copied":        copied,
-				"contentLength": r.ContentLength,
-			}, "error", "copied", "contentLength").Error("client disconnected during " + action)
+			slog.ErrorContext(ctx, "client disconnected during "+action,
+				"error", err,
+				"copied", copied,
+				"contentLength", r.ContentLength,
+			)
 			return errors.New("client disconnected")
 		default:
 		}
 	}
 
 	if err != nil {
-		dcontext.GetLogger(ctx).Errorf("unknown error reading request payload: %v", err)
+		slog.ErrorContext(ctx, "unknown error reading request payload", "error", err)
 		return err
 	}
 

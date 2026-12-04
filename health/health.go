@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 )
 
@@ -263,7 +263,7 @@ func Handler(handler http.Handler) http.Handler {
 func statusResponse(w http.ResponseWriter, r *http.Request, status int, checks map[string]string) {
 	p, err := json.Marshal(checks)
 	if err != nil {
-		dcontext.GetLogger(r.Context()).Errorf("error serializing health status: %v", err)
+		slog.ErrorContext(r.Context(), "error serializing health status", "error", err)
 		p, err = json.Marshal(struct {
 			ServerError string `json:"server_error"`
 		}{
@@ -272,7 +272,7 @@ func statusResponse(w http.ResponseWriter, r *http.Request, status int, checks m
 		status = http.StatusInternalServerError
 
 		if err != nil {
-			dcontext.GetLogger(r.Context()).Errorf("error serializing health status failure message: %v", err)
+			slog.ErrorContext(r.Context(), "error serializing health status failure message", "error", err)
 			return
 		}
 	}
@@ -281,6 +281,6 @@ func statusResponse(w http.ResponseWriter, r *http.Request, status int, checks m
 	w.Header().Set("Content-Length", fmt.Sprint(len(p)))
 	w.WriteHeader(status)
 	if _, err := w.Write(p); err != nil {
-		dcontext.GetLogger(r.Context()).Errorf("error writing health status response body: %v", err)
+		slog.ErrorContext(r.Context(), "error writing health status response body", "error", err)
 	}
 }

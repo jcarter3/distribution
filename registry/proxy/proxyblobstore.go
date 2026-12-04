@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -121,7 +122,7 @@ func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWr
 func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
 	served, err := pbs.serveLocal(ctx, w, r, dgst)
 	if err != nil {
-		dcontext.GetLogger(ctx).Errorf("Error serving blob from local storage: %s", err.Error())
+		slog.ErrorContext(ctx, "error serving blob from local storage", "error", err)
 		return err
 	}
 
@@ -176,7 +177,7 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 	defer func() {
 		if !committed {
 			if err := bw.Cancel(writerCtx); err != nil {
-				dcontext.GetLogger(ctx).WithError(err).Errorf("Error canceling blob writer")
+				slog.ErrorContext(ctx, "error canceling blob writer", "error", err)
 			}
 		}
 	}()
@@ -198,13 +199,13 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 
 	blobRef, err := reference.WithDigest(pbs.repositoryName, dgst)
 	if err != nil {
-		dcontext.GetLogger(ctx).Errorf("Error creating reference: %s", err)
+		slog.ErrorContext(ctx, "error creating reference", "error", err)
 		return err
 	}
 
 	if pbs.scheduler != nil && pbs.ttl != nil {
 		if err := pbs.scheduler.AddBlob(blobRef, *pbs.ttl); err != nil {
-			dcontext.GetLogger(ctx).Errorf("Error adding blob: %s", err)
+			slog.ErrorContext(ctx, "error adding blob", "error", err)
 			return err
 		}
 	}
