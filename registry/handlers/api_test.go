@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -19,11 +20,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
+	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
@@ -38,7 +41,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
-	hookstest "github.com/sirupsen/logrus/hooks/test"
 )
 
 var headerConfig = http.Header{
@@ -2078,8 +2080,9 @@ func testManifestAPISchema2(t *testing.T, env *testEnv, imageName reference.Name
 	// Fetch by tag name
 
 	// HEAD requests should emit a logging entry and not contain a body
-	hook := hookstest.NewGlobal()
-	defer hook.Reset()
+	hook := &captureLogHandler{next: dcontext.DefaultHandler()}
+	prevHandler := dcontext.SetDefaultHandler(hook)
+	defer dcontext.SetDefaultHandler(prevHandler)
 
 	headReq, err := http.NewRequest(http.MethodHead, manifestURL, nil)
 	if err != nil {
@@ -2097,12 +2100,12 @@ func testManifestAPISchema2(t *testing.T, env *testEnv, imageName reference.Name
 		"ETag":                  []string{fmt.Sprintf(`"%s"`, dgst)},
 	})
 
-	lastMsg := hook.LastEntry()
-	if v := lastMsg.Data["http.request.method"]; v != http.MethodHead {
+	lastData := hook.lastAttrs()
+	if v := lastData["http.request.method"]; v != http.MethodHead {
 		t.Errorf("expected http.request.method to be %q, got %q", http.MethodHead, v)
 	}
-	if v := lastMsg.Data["http.response.status"]; v != http.StatusOK {
-		t.Errorf("expected http.response.status to be %d, got %d", http.StatusOK, v)
+	if v := lastData["http.response.status"]; v != int64(http.StatusOK) {
+		t.Errorf("expected http.response.status to be %d, got %v", http.StatusOK, v)
 	}
 
 	headBody, err := io.ReadAll(headResp.Body)
@@ -3297,4 +3300,40 @@ func TestProxyManifestGetByTag(t *testing.T) {
 	checkHeaders(t, resp, http.Header{
 		"Docker-Content-Digest": []string{newDigest.String()},
 	})
+}
+
+type captureLogHandler struct {
+	next slog.Handler
+	mu   sync.Mutex
+	last map[string]any
+}
+
+func (h *captureLogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *captureLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	attrs := make(map[string]any, r.NumAttrs())
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.last = attrs
+	h.mu.Unlock()
+	return h.next.Handle(ctx, r)
+}
+
+func (h *captureLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &captureLogHandler{next: h.next.WithAttrs(attrs)}
+}
+
+func (h *captureLogHandler) WithGroup(name string) slog.Handler {
+	return &captureLogHandler{next: h.next.WithGroup(name)}
+}
+
+func (h *captureLogHandler) lastAttrs() map[string]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.last
 }

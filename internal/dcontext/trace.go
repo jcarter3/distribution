@@ -2,6 +2,8 @@ package dcontext
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"runtime"
 	"time"
 
@@ -44,7 +46,7 @@ func WithTrace(ctx context.Context) (context.Context, func(format string, a ...a
 
 	pc, file, line, _ := runtime.Caller(1)
 	f := runtime.FuncForPC(pc)
-	ctx = &traced{
+	ts := &traced{
 		Context: ctx,
 		id:      uuid.NewString(),
 		start:   time.Now(),
@@ -53,16 +55,24 @@ func WithTrace(ctx context.Context) (context.Context, func(format string, a ...a
 		file:    file,
 		line:    line,
 	}
+	ctx = ts
 
 	return ctx, func(format string, a ...any) {
-		GetLogger(ctx,
-			"trace.duration",
-			"trace.id",
-			"trace.parent.id",
-			"trace.func",
-			"trace.file",
-			"trace.line").
-			Debugf(format, a...)
+		if !slog.Default().Enabled(ctx, slog.LevelDebug) {
+			return
+		}
+		attrs := make([]any, 0, 12)
+		attrs = append(attrs,
+			"trace.duration", time.Since(ts.start),
+			"trace.id", ts.id,
+			"trace.func", ts.fnname,
+			"trace.file", ts.file,
+			"trace.line", ts.line,
+		)
+		if ts.parent != "" {
+			attrs = append(attrs, "trace.parent.id", ts.parent)
+		}
+		slog.DebugContext(ctx, fmt.Sprintf(format, a...), attrs...)
 	}
 }
 

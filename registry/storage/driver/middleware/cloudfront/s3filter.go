@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/internal/requestutil"
 )
 
@@ -36,7 +36,7 @@ func newAWSIPs(ctx context.Context, host string, updateFrequency time.Duration, 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		dcontext.GetLogger(ctx).WithError(err).Warn("failed to update AWS IP")
+		slog.WarnContext(ctx, "failed to update AWS IP", "error", err)
 	}
 	go ips.updater()
 	return ips, nil
@@ -116,9 +116,7 @@ func (s *awsIPs) tryUpdate(ctx context.Context) error {
 
 		_, network, err := net.ParseCIDR(prefix)
 		if err != nil {
-			dcontext.GetLoggerWithFields(dcontext.Background(), map[any]any{
-				"cidr": prefix,
-			}).Error("unparseable cidr")
+			slog.ErrorContext(ctx, "unparseable cidr", "cidr", prefix, "error", err)
 			return
 		}
 		if regionAllowed {
@@ -150,12 +148,12 @@ func (s *awsIPs) updater() {
 		time.Sleep(s.updateFrequency)
 		select {
 		case <-s.updaterStopChan:
-			dcontext.GetLogger(ctx).Info("aws ip updater received stop signal")
+			slog.InfoContext(ctx, "aws ip updater received stop signal")
 			return
 		default:
 			err := s.tryUpdate(ctx)
 			if err != nil {
-				dcontext.GetLogger(ctx).WithError(err).Error("git  AWS IP")
+				slog.ErrorContext(ctx, "failed to update AWS IP", "error", err)
 			}
 		}
 	}
@@ -172,9 +170,7 @@ func (s *awsIPs) getCandidateNetworks(ip net.IP) []net.IPNet {
 	} else if ip.To16() != nil {
 		return s.ipv6
 	} else {
-		dcontext.GetLoggerWithFields(dcontext.Background(), map[any]any{
-			"ip": ip,
-		}).Error("unknown ip address format")
+		slog.Error("unknown ip address format", "ip", ip)
 		// assume mismatch, pass through cloudfront
 		return nil
 	}
@@ -208,17 +204,19 @@ func parseIPFromRequest(request *http.Request) (net.IP, error) {
 func eligibleForS3(request *http.Request, awsIPs *awsIPs) bool {
 	if awsIPs != nil && awsIPs.initialized {
 		if addr, err := parseIPFromRequest(request); err == nil {
-			loggerField := map[any]any{
-				"user-client": request.UserAgent(),
-				"ip":          requestutil.RemoteIP(request),
-			}
 			if awsIPs.contains(addr) {
-				dcontext.GetLoggerWithFields(request.Context(), loggerField).Info("request from the allowed AWS region, skipping CloudFront")
+				slog.InfoContext(request.Context(), "request from the allowed AWS region, skipping CloudFront",
+					"user-client", request.UserAgent(),
+					"ip", requestutil.RemoteIP(request),
+				)
 				return true
 			}
-			dcontext.GetLoggerWithFields(request.Context(), loggerField).Warn("request not from the allowed AWS region, fallback to CloudFront")
+			slog.WarnContext(request.Context(), "request not from the allowed AWS region, fallback to CloudFront",
+				"user-client", request.UserAgent(),
+				"ip", requestutil.RemoteIP(request),
+			)
 		} else {
-			dcontext.GetLogger(request.Context()).WithError(err).Warn("failed to parse ip address from context, fallback to CloudFront")
+			slog.WarnContext(request.Context(), "failed to parse ip address from context, fallback to CloudFront", "error", err)
 		}
 	}
 	return false

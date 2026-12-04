@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -36,7 +37,6 @@ func WithRequest(ctx context.Context, r *http.Request) context.Context {
 	return &httpRequestContext{
 		Context:   ctx,
 		startedAt: time.Now(),
-		id:        uuid.NewString(),
 		r:         r,
 	}
 }
@@ -87,53 +87,54 @@ func WithVars(ctx context.Context, r *http.Request) context.Context {
 	}
 }
 
-// GetRequestLogger returns a logger that contains fields from the request in
-// the current context. If the request is not available in the context, no
-// fields will display. Request loggers can safely be pushed onto the context.
-func GetRequestLogger(ctx context.Context) Logger {
-	return GetLogger(ctx,
-		"http.request.id",
-		"http.request.method",
-		"http.request.host",
-		"http.request.uri",
-		"http.request.referer",
-		"http.request.useragent",
-		"http.request.remoteaddr",
-		"http.request.contenttype")
-}
-
-// GetResponseLogger reads the current response stats and builds a logger.
-// Because the values are read at call time, pushing a logger returned from
-// this function on the context will lead to missing or invalid data. Only
-// call this at the end of a request, after the response has been written.
-func GetResponseLogger(ctx context.Context) Logger {
-	l := getLogrusLogger(ctx,
-		"http.response.written",
-		"http.response.status",
-		"http.response.contenttype")
-
-	duration := Since(ctx, "http.request.startedat")
-
-	if duration > 0 {
-		l = l.WithField("http.response.duration", duration.String())
+// ResponseAttrs returns slog attributes describing the HTTP response
+// (written bytes, status, content type, and duration) for the current request
+// context. Callers should guard with slog.Default().Enabled when logging at
+// non-error levels to avoid work on disabled levels.
+func ResponseAttrs(ctx context.Context) []any {
+	attrs := make([]any, 0, 8)
+	if v := ctx.Value("http.response.written"); v != nil {
+		attrs = append(attrs, slog.Any("http.response.written", v))
 	}
-
-	return l
+	if v := ctx.Value("http.response.status"); v != nil {
+		attrs = append(attrs, slog.Any("http.response.status", v))
+	}
+	if v := ctx.Value("http.response.contenttype"); v != nil {
+		attrs = append(attrs, slog.Any("http.response.contenttype", v))
+	}
+	if duration := Since(ctx, "http.request.startedat"); duration > 0 {
+		attrs = append(attrs, slog.String("http.response.duration", duration.String()))
+	}
+	return attrs
 }
+
+type httpRequestContextKey struct{}
 
 // httpRequestContext makes information about a request available to context.
 type httpRequestContext struct {
 	context.Context
 
 	startedAt time.Time
-	id        string
 	r         *http.Request
+
+	idOnce sync.Once
+	id     string
+}
+
+func (ctx *httpRequestContext) requestID() string {
+	ctx.idOnce.Do(func() {
+		ctx.id = uuid.NewString()
+	})
+	return ctx.id
 }
 
 // Value returns a keyed element of the request for use in the context. To get
 // the request itself, query "request". For other components, access them as
 // "request.<component>". For example, r.RequestURI
 func (ctx *httpRequestContext) Value(key any) any {
+	if _, ok := key.(httpRequestContextKey); ok {
+		return ctx
+	}
 	if keyStr, ok := key.(string); ok {
 		switch keyStr {
 		case "http.request":
@@ -154,7 +155,7 @@ func (ctx *httpRequestContext) Value(key any) any {
 		case "http.request.useragent":
 			return ctx.r.UserAgent()
 		case "http.request.id":
-			return ctx.id
+			return ctx.requestID()
 		case "http.request.startedat":
 			return ctx.startedAt
 		case "http.request.contenttype":

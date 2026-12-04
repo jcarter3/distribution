@@ -6,10 +6,10 @@
 package htpasswd
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,14 +18,12 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/auth"
-	"github.com/sirupsen/logrus"
 )
 
 func init() {
 	if err := auth.Register("htpasswd", auth.InitFunc(newAccessController)); err != nil {
-		logrus.Errorf("failed to register htpasswd auth: %v", err)
+		slog.Error("failed to register htpasswd auth", "error", err)
 	}
 }
 
@@ -158,9 +156,6 @@ func createHtpasswdFile(path string) error {
 	if _, err := fmt.Fprintf(f, "docker:%s", string(encryptedPass[:])); err != nil {
 		return err
 	}
-	dcontext.GetLoggerWithFields(context.Background(), map[any]any{
-		"user":     "docker",
-		"password": pass,
-	}).Warnf("htpasswd is missing, provisioning with default user")
+	slog.Warn("htpasswd is missing, provisioning with default user", "user", "docker", "password", pass)
 	return nil
 }

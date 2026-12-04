@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/distribution/distribution/v3"
@@ -75,13 +76,13 @@ func getDigest(ctx context.Context) (dgst digest.Digest, err error) {
 	dgstStr := dcontext.GetStringValue(ctx, "vars.digest")
 
 	if dgstStr == "" {
-		dcontext.GetLogger(ctx).Errorf("digest not available")
+		slog.ErrorContext(ctx, "digest not available")
 		return "", errDigestNotAvailable
 	}
 
 	d, err := digest.Parse(dgstStr)
 	if err != nil {
-		dcontext.GetLogger(ctx).Errorf("error parsing digest=%q: %v", dgstStr, err)
+		slog.ErrorContext(ctx, "error parsing digest", "digest", dgstStr, "error", err)
 		return "", err
 	}
 

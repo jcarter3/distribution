@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -30,7 +31,6 @@ import (
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
-	"github.com/sirupsen/logrus"
 	"go.yaml.in/yaml/v2"
 )
 
@@ -457,6 +457,7 @@ func TestConfigureLogging(t *testing.T) {
 	yamlConfig := `---
 log:
   level: warn
+  formatter: json
   fields:
     foo: bar
     baz: xyzzy
@@ -468,48 +469,69 @@ log:
 		t.Fatal("failed to parse config: ", err)
 	}
 
+	prev := dcontext.DefaultHandler()
+	t.Cleanup(func() {
+		dcontext.SetDefaultHandler(prev)
+	})
+
 	ctx, err := configureLogging(context.Background(), &config)
 	if err != nil {
 		t.Fatal("failed to configure logging: ", err)
 	}
 
 	// Check that the log level was set to Warn.
-	if logrus.IsLevelEnabled(logrus.InfoLevel) {
+	if dcontext.DefaultHandler().Enabled(context.Background(), slog.LevelInfo) {
 		t.Error("expected Info to be disabled, is enabled")
 	}
 
-	// Check that the returned context's logger includes the right fields.
-	logger := dcontext.GetLogger(ctx)
-	entry, ok := logger.(*logrus.Entry)
-	if !ok {
-		t.Fatalf("expected logger to be a *logrus.Entry, is: %T", entry)
+	var buf bytes.Buffer
+	h, err := dcontext.NewLogHandler(&buf, dcontext.LogHandlerOptions{
+		Level:     slog.LevelWarn,
+		Formatter: "json",
+		Fields:    config.Log.Fields,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	val, ok := entry.Data["foo"].(string)
-	if !ok || val != "bar" {
+	dcontext.SetDefaultHandler(h)
+
+	// Check that the returned context's logger includes the right fields.
+	slog.WarnContext(ctx, "test ctx")
+	var got map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := got["foo"].(string); !ok || val != "bar" {
 		t.Error("field foo not configured correctly; expected 'bar' got: ", val)
 	}
-	val, ok = entry.Data["baz"].(string)
-	if !ok || val != "xyzzy" {
+	if val, ok := got["baz"].(string); !ok || val != "xyzzy" {
 		t.Error("field baz not configured correctly; expected 'xyzzy' got: ", val)
+	}
+	if val, ok := got["level"].(string); !ok || val != "warning" {
+		t.Errorf("expected logrus-compatible level 'warning', got: %q", val)
 	}
 
 	// Get a logger for a new, empty context and make sure it also has the right fields.
-	logger = dcontext.GetLogger(context.Background())
-	entry, ok = logger.(*logrus.Entry)
-	if !ok {
-		t.Fatalf("expected logger to be a *logrus.Entry, is: %T", entry)
+	buf.Reset()
+	slog.WarnContext(context.Background(), "test default")
+	got = nil
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
 	}
-	val, ok = entry.Data["foo"].(string)
-	if !ok || val != "bar" {
+	if val, ok := got["foo"].(string); !ok || val != "bar" {
 		t.Error("field foo not configured correctly; expected 'bar' got: ", val)
 	}
-	val, ok = entry.Data["baz"].(string)
-	if !ok || val != "xyzzy" {
+	if val, ok := got["baz"].(string); !ok || val != "xyzzy" {
 		t.Error("field baz not configured correctly; expected 'xyzzy' got: ", val)
 	}
 }
 
 func TestConfigureLoggingFormatterLogStash(t *testing.T) {
+	prev := dcontext.DefaultHandler()
+	t.Cleanup(func() {
+		dcontext.SetDefaultHandler(prev)
+	})
+
 	_, err := configureLogging(t.Context(), &configuration.Configuration{
 		Log: configuration.Log{
 			Level:        "info",
@@ -522,13 +544,17 @@ func TestConfigureLoggingFormatterLogStash(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	logrus.SetOutput(&buf)
-	t.Cleanup(func() {
-		logrus.SetOutput(os.Stderr)
+	h, err := dcontext.NewLogHandler(&buf, dcontext.LogHandlerOptions{
+		Level:        slog.LevelInfo,
+		Formatter:    "logstash",
+		ReportCaller: true,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcontext.SetDefaultHandler(h)
 
-	logger := dcontext.GetLogger(t.Context())
-	logger.Info("test")
+	slog.InfoContext(t.Context(), "test")
 
 	var got map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {

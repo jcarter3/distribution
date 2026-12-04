@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
 )
@@ -121,7 +121,7 @@ func (ttles *TTLExpirationScheduler) Start() error {
 		return fmt.Errorf("scheduler already started")
 	}
 
-	dcontext.GetLogger(ttles.ctx).Infof("Starting cached object TTL expiration scheduler...")
+	slog.InfoContext(ttles.ctx, "starting cached object TTL expiration scheduler")
 	ttles.stopped = false
 
 	// Start timer for each deserialized entry
@@ -143,7 +143,7 @@ func (ttles *TTLExpirationScheduler) Start() error {
 
 				err := ttles.writeState()
 				if err != nil {
-					dcontext.GetLogger(ttles.ctx).Errorf("Error writing scheduler state: %s", err)
+					slog.ErrorContext(ttles.ctx, "error writing scheduler state", "error", err)
 				} else {
 					ttles.indexDirty = false
 				}
@@ -164,7 +164,7 @@ func (ttles *TTLExpirationScheduler) add(r reference.Reference, ttl time.Duratio
 		Expiry:    time.Now().Add(ttl),
 		EntryType: eType,
 	}
-	dcontext.GetLogger(ttles.ctx).Infof("Adding new scheduler entry for %s with ttl=%s", entry.Key, time.Until(entry.Expiry))
+	slog.InfoContext(ttles.ctx, "adding new scheduler entry", "key", entry.Key, "ttl", time.Until(entry.Expiry))
 	if oldEntry, present := ttles.entries[entry.Key]; present && oldEntry.timer != nil {
 		oldEntry.timer.Stop()
 	}
@@ -194,10 +194,10 @@ func (ttles *TTLExpirationScheduler) startTimer(entry *schedulerEntry, ttl time.
 		ref, err := reference.Parse(entry.Key)
 		if err == nil {
 			if err := f(ref); err != nil {
-				dcontext.GetLogger(ttles.ctx).Errorf("Scheduler error returned from OnExpire(%s): %s", entry.Key, err)
+				slog.ErrorContext(ttles.ctx, "scheduler error returned from OnExpire", "key", entry.Key, "error", err)
 			}
 		} else {
-			dcontext.GetLogger(ttles.ctx).Errorf("Error unpacking reference: %s", err)
+			slog.ErrorContext(ttles.ctx, "error unpacking reference", "error", err)
 		}
 
 		delete(ttles.entries, entry.Key)

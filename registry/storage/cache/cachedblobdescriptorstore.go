@@ -2,9 +2,9 @@ package cache
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	prometheus "github.com/distribution/distribution/v3/metrics"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -51,12 +51,12 @@ func (cbds *cachedBlobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1
 
 	if cacheErr == distribution.ErrBlobUnknown {
 		if err := cbds.cache.SetDescriptor(ctx, dgst, desc); err != nil {
-			dcontext.GetLoggerWithField(ctx, "blob", dgst).WithError(err).Error("error from cache setting desc")
+			slog.ErrorContext(ctx, "error from cache setting desc", "blob", dgst, "error", err)
 		}
 		// we don't need to return cache error upstream if any. continue returning value from backend
 	} else {
 		// unknown error from cache. just log and error. do not store cache as it may be trigger many set calls
-		dcontext.GetLoggerWithField(ctx, "blob", dgst).WithError(cacheErr).Error("error from cache stat(ing) blob")
+		slog.ErrorContext(ctx, "error from cache stat(ing) blob", "blob", dgst, "error", cacheErr)
 		cacheErrorCount.Inc(1)
 	}
 
@@ -78,7 +78,7 @@ func (cbds *cachedBlobStatter) Clear(ctx context.Context, dgst digest.Digest) er
 
 func (cbds *cachedBlobStatter) SetDescriptor(ctx context.Context, dgst digest.Digest, desc v1.Descriptor) error {
 	if err := cbds.cache.SetDescriptor(ctx, dgst, desc); err != nil {
-		dcontext.GetLoggerWithField(ctx, "blob", dgst).WithError(err).Error("error from cache setting desc")
+		slog.ErrorContext(ctx, "error from cache setting desc", "blob", dgst, "error", err)
 	}
 	return nil
 }

@@ -5,15 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path"
 	"time"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/sirupsen/logrus"
 )
 
 var errResumableDigestNotAvailable = errors.New("resumable digest not available")
@@ -58,7 +57,7 @@ func (bw *blobWriter) StartedAt() time.Time {
 // Commit marks the upload as completed, returning a valid descriptor. The
 // final size and digest are checked against the first descriptor provided.
 func (bw *blobWriter) Commit(ctx context.Context, desc v1.Descriptor) (v1.Descriptor, error) {
-	dcontext.GetLogger(ctx).Debug("(*blobWriter).Commit")
+	slog.DebugContext(ctx, "(*blobWriter).Commit")
 
 	if err := bw.fileWriter.Commit(ctx); err != nil {
 		return v1.Descriptor{}, err
@@ -96,14 +95,14 @@ func (bw *blobWriter) Commit(ctx context.Context, desc v1.Descriptor) (v1.Descri
 // Cancel the blob upload process, releasing any resources associated with
 // the writer and canceling the operation.
 func (bw *blobWriter) Cancel(ctx context.Context) error {
-	dcontext.GetLogger(ctx).Debug("(*blobWriter).Cancel")
+	slog.DebugContext(ctx, "(*blobWriter).Cancel")
 	if err := bw.fileWriter.Cancel(ctx); err != nil {
 		return err
 	}
 	bw.cancelled = true
 
 	if err := bw.Close(); err != nil {
-		dcontext.GetLogger(ctx).Errorf("error closing blobwriter: %s", err)
+		slog.ErrorContext(ctx, "error closing blobwriter", "error", err)
 	}
 
 	return bw.removeResources(ctx)
@@ -299,12 +298,10 @@ func (bw *blobWriter) validateBlob(ctx context.Context, desc v1.Descriptor) (v1.
 	}
 
 	if !verified {
-		dcontext.GetLoggerWithFields(ctx,
-			map[any]any{
-				"canonical": canonical,
-				"provided":  desc.Digest,
-			}, "canonical", "provided").
-			Errorf("canonical digest does match provided digest")
+		slog.ErrorContext(ctx, "canonical digest does match provided digest",
+			"canonical", canonical,
+			"provided", desc.Digest,
+		)
 		return v1.Descriptor{}, distribution.ErrBlobInvalidDigest{
 			Digest: desc.Digest,
 			Reason: fmt.Errorf("content does not match digest"),
@@ -365,9 +362,9 @@ func (bw *blobWriter) moveBlob(ctx context.Context, desc v1.Descriptor) error {
 			}
 
 			// We let this fail during the move below.
-			logrus.
-				WithField("upload.id", bw.ID()).
-				WithField("digest", desc.Digest).Warnf("attempted to move zero-length content with non-zero digest")
+			slog.Warn("attempted to move zero-length content with non-zero digest",
+				"upload.id", bw.ID(),
+				"digest", desc.Digest)
 		default:
 			return err // unrelated error
 		}
@@ -401,7 +398,7 @@ func (bw *blobWriter) removeResources(ctx context.Context) error {
 			// This should be uncommon enough such that returning an error
 			// should be okay. At this point, the upload should be mostly
 			// complete, but perhaps the backend became unaccessible.
-			dcontext.GetLogger(ctx).Errorf("unable to delete layer upload resources %q: %v", dirPath, err)
+			slog.ErrorContext(ctx, "unable to delete layer upload resources", "path", dirPath, "error", err)
 			return err
 		}
 	}
@@ -419,7 +416,7 @@ func (bw *blobWriter) Reader() (io.ReadCloser, error) {
 		}
 		switch err.(type) {
 		case storagedriver.PathNotFoundError:
-			dcontext.GetLogger(bw.ctx).Debugf("Nothing found on try %d, sleeping...", try)
+			slog.DebugContext(bw.ctx, "Nothing found on try, sleeping...", "try", try)
 			time.Sleep(1 * time.Second)
 			try++
 		default:

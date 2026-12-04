@@ -6,15 +6,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/docker/go-metrics"
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/crypto/acme"
@@ -114,13 +113,15 @@ var ServeCmd = &cobra.Command{
 		}
 		registry, err := NewRegistry(ctx, config)
 		if err != nil {
-			logrus.Fatalln(err)
+			slog.Log(ctx, dcontext.LevelFatal, "failed to create registry", "error", err)
+			os.Exit(1)
 		}
 
 		configureDebugServer(config)
 
 		if err = registry.ListenAndServe(); err != nil {
-			logrus.Fatalln(err)
+			slog.Log(ctx, dcontext.LevelFatal, "registry server error", "error", err)
+			os.Exit(1)
 		}
 	},
 }
@@ -239,19 +240,19 @@ func (registry *Registry) ListenAndServe() error {
 		if !ok {
 			return fmt.Errorf("unknown minimum TLS level '%s' specified for http.tls.minimumtls", config.HTTP.TLS.MinimumTLS)
 		}
-		dcontext.GetLogger(registry.app).Infof("restricting TLS version to %s or higher", config.HTTP.TLS.MinimumTLS)
+		slog.InfoContext(registry.app, "restricting TLS version", "min_version", config.HTTP.TLS.MinimumTLS)
 
 		var tlsCipherSuites []uint16
 		// configuring cipher suites are no longer supported after the tls1.3.
 		// (https://go.dev/blog/tls-cipher-suites)
 		if tlsMinVersion > tls.VersionTLS12 {
-			dcontext.GetLogger(registry.app).Warnf("restricting TLS cipher suites to empty. Because configuring cipher suites is no longer supported in %s", config.HTTP.TLS.MinimumTLS)
+			slog.WarnContext(registry.app, "restricting TLS cipher suites to empty because configuring cipher suites is no longer supported", "min_version", config.HTTP.TLS.MinimumTLS)
 		} else {
 			tlsCipherSuites, err = getCipherSuites(config.HTTP.TLS.CipherSuites)
 			if err != nil {
 				return err
 			}
-			dcontext.GetLogger(registry.app).Infof("restricting TLS cipher suites to: %s", strings.Join(getCipherSuiteNames(tlsCipherSuites), ","))
+			slog.InfoContext(registry.app, "restricting TLS cipher suites", "cipher_suites", strings.Join(getCipherSuiteNames(tlsCipherSuites), ","))
 		}
 
 		tlsConf := &tls.Config{
@@ -297,7 +298,7 @@ func (registry *Registry) ListenAndServe() error {
 			}
 
 			for _, subj := range pool.Subjects() { //nolint:staticcheck // FIXME(thaJeztah): ignore SA1019: ac.(*accessController).rootCerts.Subjects has been deprecated since Go 1.18: if s was returned by SystemCertPool, Subjects will not include the system roots. (staticcheck)
-				dcontext.GetLogger(registry.app).Debugf("CA Subject: %s", string(subj))
+				slog.DebugContext(registry.app, "CA Subject", "subject", string(subj))
 			}
 
 			if config.HTTP.TLS.ClientAuth != "" {
@@ -316,9 +317,9 @@ func (registry *Registry) ListenAndServe() error {
 		}
 
 		ln = tls.NewListener(ln, tlsConf)
-		dcontext.GetLogger(registry.app).Infof("listening on %v, tls", ln.Addr())
+		slog.InfoContext(registry.app, "listening", "addr", ln.Addr(), "tls", true)
 	} else {
-		dcontext.GetLogger(registry.app).Infof("listening on %v", ln.Addr())
+		slog.InfoContext(registry.app, "listening", "addr", ln.Addr())
 	}
 
 	if config.HTTP.DrainTimeout == 0 {
@@ -338,7 +339,7 @@ func (registry *Registry) ListenAndServe() error {
 	case err := <-serveErr:
 		return err
 	case <-registry.quit:
-		dcontext.GetLogger(registry.app).Info("stopping server gracefully. Draining connections for ", config.HTTP.DrainTimeout)
+		slog.InfoContext(registry.app, "stopping server gracefully", "drain_timeout", config.HTTP.DrainTimeout)
 		// shutdown the server with a grace period of configured timeout
 		c, cancel := context.WithTimeout(context.Background(), config.HTTP.DrainTimeout)
 		defer cancel()
@@ -358,9 +359,10 @@ func (registry *Registry) Shutdown(ctx context.Context) error {
 func configureDebugServer(config *configuration.Configuration) {
 	if config.HTTP.Debug.Addr != "" {
 		go func(addr string) {
-			logrus.Infof("debug server listening %v", addr)
+			slog.Info("debug server listening", "addr", addr)
 			if err := http.ListenAndServe(addr, nil); err != nil {
-				logrus.Fatalf("error listening on debug interface: %v", err)
+				slog.Log(context.Background(), dcontext.LevelFatal, "error listening on debug interface", "error", err)
+				os.Exit(1)
 			}
 		}(config.HTTP.Debug.Addr)
 		configurePrometheus(config)
@@ -373,7 +375,7 @@ func configurePrometheus(config *configuration.Configuration) {
 		if path == "" {
 			path = "/metrics"
 		}
-		logrus.Info("providing prometheus metrics on ", path)
+		slog.Info("providing prometheus metrics", "path", path)
 		http.Handle(path, metrics.Handler())
 	}
 }
@@ -381,64 +383,42 @@ func configurePrometheus(config *configuration.Configuration) {
 // configureLogging prepares the context with a logger using the
 // configuration.
 func configureLogging(ctx context.Context, config *configuration.Configuration) (context.Context, error) {
-	logrus.SetLevel(logLevel(config.Log.Level))
-	logrus.SetReportCaller(config.Log.ReportCaller)
-
 	formatter := config.Log.Formatter
 	if formatter == "" {
 		formatter = defaultLogFormatter
 	}
 
-	switch formatter {
-	case "json":
-		logrus.SetFormatter(&logrus.JSONFormatter{
-			TimestampFormat:   time.RFC3339Nano,
-			DisableHTMLEscape: true,
-		})
-	case "text":
-		logrus.SetFormatter(&logrus.TextFormatter{
-			TimestampFormat: time.RFC3339Nano,
-		})
-	case "logstash":
-		logrus.SetFormatter(&logrus.JSONFormatter{
-			TimestampFormat: time.RFC3339Nano,
-			FieldMap: logrus.FieldMap{
-				logrus.FieldKeyFunc: "function",
-			},
-		})
-	default:
-		return ctx, fmt.Errorf("unsupported logging formatter: %q", formatter)
+	h, err := dcontext.NewLogHandler(os.Stderr, dcontext.LogHandlerOptions{
+		Level:        logLevel(config.Log.Level),
+		Formatter:    formatter,
+		ReportCaller: config.Log.ReportCaller,
+		Fields:       config.Log.Fields,
+	})
+	if err != nil {
+		return ctx, err
 	}
+	dcontext.SetDefaultHandler(h)
 
-	logrus.Debugf("using %q logging formatter", formatter)
+	slog.Debug("using logging formatter", "formatter", formatter)
 	if len(config.Log.Fields) > 0 {
-		// build up the static fields, if present.
-		var fields []any
-		for k := range config.Log.Fields {
-			fields = append(fields, k)
-		}
-
 		ctx = dcontext.WithValues(ctx, config.Log.Fields)
-		ctx = dcontext.WithLogger(ctx, dcontext.GetLogger(ctx, fields...))
 	}
 
-	dcontext.SetDefaultLogger(dcontext.GetLogger(ctx))
 	return ctx, nil
 }
 
-func logLevel(level configuration.Loglevel) logrus.Level {
-	l, err := logrus.ParseLevel(string(level))
+func logLevel(level configuration.Loglevel) slog.Level {
+	l, err := dcontext.ParseLevel(string(level))
 	if err != nil {
-		l = logrus.InfoLevel
-		logrus.Warnf("error parsing level %q: %v, using %q	", level, err, l)
+		l = slog.LevelInfo
+		slog.Warn("error parsing log level, using default", "level", level, "error", err, "default", dcontext.LevelString(l))
 	}
 
 	return l
 }
 
 // panicHandler add an HTTP handler to web app. The handler recover the happening
-// panic. logrus.Panic transmits panic message to pre-config log hooks, which is
-// defined in config.yml.
+// panic and logs it at panic level so pre-configured log hooks are notified.
 func panicHandler(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -446,7 +426,9 @@ func panicHandler(handler http.Handler) http.Handler {
 				if err == http.ErrAbortHandler {
 					panic(err)
 				}
-				logrus.Panic(fmt.Sprintf("%v", err))
+				msg := fmt.Sprintf("%v", err)
+				slog.Log(r.Context(), dcontext.LevelPanic, msg)
+				panic(msg)
 			}
 		}()
 		handler.ServeHTTP(w, r)

@@ -6,13 +6,10 @@ type versionKey struct{}
 
 func (versionKey) String() string { return "version" }
 
-// WithVersion stores the application version in the context. The new context
-// gets a logger to ensure log messages are marked with the application
-// version.
+// WithVersion stores the application version in the context so log messages
+// emitted with this context include the "version" attribute.
 func WithVersion(ctx context.Context, version string) context.Context {
-	ctx = context.WithValue(ctx, versionKey{}, version)
-	// push a new logger onto the stack
-	return WithLogger(ctx, GetLogger(ctx, versionKey{}))
+	return context.WithValue(ctx, versionKey{}, version)
 }
 
 // GetVersion returns the application version from the context. An empty

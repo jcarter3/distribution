@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"github.com/distribution/distribution/v3/internal/client/auth"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 	"github.com/distribution/distribution/v3/internal/client/transport"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
@@ -160,6 +160,16 @@ func (pr *proxyingRegistry) Repositories(ctx context.Context, repos []string, la
 	return pr.embedded.Repositories(ctx, repos, last)
 }
 
+type slogDebugfAdapter struct {
+	ctx context.Context
+}
+
+func (a slogDebugfAdapter) Debugf(format string, args ...any) {
+	if slog.Default().Enabled(a.ctx, slog.LevelDebug) {
+		slog.DebugContext(a.ctx, fmt.Sprintf(format, args...))
+	}
+}
+
 func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository string, tr http.RoundTripper) transport.RequestModifier {
 	tkopts := auth.TokenHandlerOptions{
 		Transport:   tr,
@@ -170,7 +180,7 @@ func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository s
 				Actions:    []string{"pull"},
 			},
 		},
-		Logger: dcontext.GetLogger(ctx),
+		Logger: slogDebugfAdapter{ctx: ctx},
 	}
 
 	return auth.NewAuthorizer(pr.authChallenger.challengeManager(),
@@ -299,7 +309,7 @@ func (r *remoteAuthChallenger) tryEstablishChallenges(ctx context.Context) error
 	if err := r.cm.AddResponse(resp); err != nil {
 		return err
 	}
-	dcontext.GetLogger(ctx).Infof("Challenge established with upstream: %s", remoteURL.Redacted())
+	slog.InfoContext(ctx, "challenge established with upstream", "url", remoteURL.Redacted())
 
 	return nil
 }
