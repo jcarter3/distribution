@@ -72,7 +72,7 @@ func (ch *catalogHandler) GetCatalog(w http.ResponseWriter, r *http.Request) {
 			// Request one extra entry to detect whether more pages exist.
 			Limit: entries + 1,
 		}
-		for repo, err := range ch.App.flatRegistry.Repositories(ch.Context, params) {
+		for repo, err := range ch.App.registry.Repositories(ch.Context, params) {
 			if err != nil {
 				if _, pathNotFound := err.(driver.PathNotFoundError); !pathNotFound {
 					ch.Errors = append(ch.Errors, errcode.ErrorCodeUnknown.WithDetail(err))

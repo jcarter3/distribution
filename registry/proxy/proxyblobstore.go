@@ -2,11 +2,12 @@ package proxy
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,265 +20,334 @@ import (
 	"github.com/distribution/reference"
 )
 
-type proxyBlobStore struct {
-	localStore        distribution.BlobStore
-	remoteStore       distribution.BlobStore
-	scheduler         *scheduler.TTLExpirationScheduler
-	ttl               *time.Duration
-	cacheWriteTimeout time.Duration
-	rangePassthrough  bool
-	repositoryName    reference.Named
-	authChallenger    authChallenger
-}
-
-var _ distribution.BlobStore = &proxyBlobStore{}
-
-// inflight tracks currently downloading blobs
+// inflight tracks currently downloading blobs.
 var inflight = make(map[digest.Digest]struct{})
 
-// mu protects inflight
+// mu protects inflight.
 var mu sync.Mutex
 
-func setResponseHeaders(h http.Header, desc v1.Descriptor, digest digest.Digest) {
-	h.Set("Content-Length", strconv.FormatInt(desc.Size, 10))
-	h.Set("Content-Type", desc.MediaType)
-	h.Set("Docker-Content-Digest", digest.String())
-	h.Set("Etag", fmt.Sprintf(`"%s"`, digest))
-}
-
-// blobResponseWriter sets the blob headers on the first body write. Until then
-// the handler can still send an error response with its own headers.
-type blobResponseWriter struct {
-	dst    io.Writer
-	header http.Header
-	desc   v1.Descriptor
-	digest digest.Digest
-}
-
-func (w *blobResponseWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+// ResolveBlob checks local storage first, falling back to the remote registry
+// on a cache miss.
+func (pr *proxyingRegistry) ResolveBlob(ctx context.Context, repo string, dgst digest.Digest) (v1.Descriptor, error) {
+	desc, err := pr.local.ResolveBlob(ctx, repo, dgst)
+	if err == nil {
+		return desc, nil
 	}
-	if w.header != nil {
-		setResponseHeaders(w.header, w.desc, w.digest)
-		w.header = nil
-	}
-	return w.dst.Write(p)
-}
-
-func (pbs *proxyBlobStore) copyContent(ctx context.Context, dgst digest.Digest, writer io.Writer, h http.Header) (v1.Descriptor, error) {
-	desc, err := pbs.remoteStore.Stat(ctx, dgst)
-	if err != nil {
+	if !errors.Is(err, distribution.ErrBlobUnknown) {
 		return v1.Descriptor{}, err
 	}
 
-	remoteReader, err := pbs.remoteStore.Open(ctx, dgst)
-	if err != nil {
+	if err := pr.authChallenger.tryEstablishChallenges(ctx); err != nil {
 		return v1.Descriptor{}, err
 	}
 
-	defer remoteReader.Close()
-
-	dst := &blobResponseWriter{dst: writer, header: h, desc: desc, digest: dgst}
-	if _, err := io.CopyN(dst, remoteReader, desc.Size); err != nil {
+	remoteRepo, _, err := pr.remoteRepository(ctx, repo)
+	if err != nil {
 		return v1.Descriptor{}, err
 	}
-
-	proxyMetrics.BlobPull(uint64(desc.Size))
-	proxyMetrics.BlobPush(uint64(desc.Size), false)
-
-	return desc, nil
+	return remoteRepo.Blobs(ctx).Stat(ctx, dgst)
 }
 
-func (pbs *proxyBlobStore) serveLocal(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) (bool, error) {
-	localDesc, err := pbs.localStore.Stat(ctx, dgst)
-	if err != nil {
-		// Stat can report a zero sized file here if it's checked between creation
-		// and population.  Return nil error, and continue
-		return false, nil
+// GetBlob serves a blob from local storage when cached, or streams it from the
+// remote registry while concurrently populating the local cache.
+func (pr *proxyingRegistry) GetBlob(ctx context.Context, repo string, dgst digest.Digest) (distribution.BlobReader, error) {
+	if br, err := pr.local.GetBlob(ctx, repo, dgst); err == nil {
+		proxyMetrics.BlobPush(uint64(br.Descriptor().Size), true)
+		return br, nil
 	}
 
-	proxyMetrics.BlobPush(uint64(localDesc.Size), true)
-	return true, pbs.localStore.ServeBlob(ctx, w, r, dgst)
+	if err := pr.authChallenger.tryEstablishChallenges(ctx); err != nil {
+		return nil, err
+	}
+
+	remoteRepo, named, err := pr.remoteRepository(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	remoteBlobs := remoteRepo.Blobs(ctx)
+
+	desc, err := remoteBlobs.Stat(ctx, dgst)
+	if err != nil {
+		return nil, err
+	}
+	if desc.Digest == "" {
+		desc.Digest = dgst
+	}
+
+	remoteReader, err := remoteBlobs.Open(ctx, dgst)
+	if err != nil {
+		return nil, err
+	}
+
+	mu.Lock()
+	_, alreadyInflight := inflight[dgst]
+	if !alreadyInflight {
+		inflight[dgst] = struct{}{}
+	}
+	mu.Unlock()
+
+	if alreadyInflight {
+		// Another request is already populating the local cache for this digest;
+		// stream directly from upstream without a duplicate cache write.
+		return &proxyStreamBlobReader{
+			rc:        remoteReader,
+			desc:      desc,
+			remaining: desc.Size,
+		}, nil
+	}
+
+	releaseInflight := func() {
+		mu.Lock()
+		delete(inflight, dgst)
+		mu.Unlock()
+	}
+
+	// Create a detached context for the cache writer so commit/cancel can
+	// finish even if the HTTP request context is canceled.
+	writerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pr.cacheWriteTimeout)
+	bw, err := pr.local.PushBlobChunked(writerCtx, repo, 0)
+	if err != nil {
+		cancel()
+		releaseInflight()
+		_ = remoteReader.Close()
+		return nil, err
+	}
+
+	// Empty blobs have no body reads; commit immediately before returning.
+	if desc.Size == 0 {
+		_ = remoteReader.Close()
+		_, err = bw.Commit(writerCtx, desc)
+		if err != nil {
+			if cancelErr := bw.Cancel(writerCtx); cancelErr != nil {
+				slog.ErrorContext(ctx, "error canceling blob writer", "error", cancelErr)
+			}
+			cancel()
+			releaseInflight()
+			return nil, err
+		}
+		pr.scheduleBlobExpiration(ctx, named, dgst)
+		proxyMetrics.BlobPull(0)
+		proxyMetrics.BlobPush(0, false)
+		cancel()
+		releaseInflight()
+		return distribution.NewBytesBlobReader(desc, nil), nil
+	}
+
+	return &proxyCachingBlobReader{
+		ctx:             ctx,
+		writerCtx:       writerCtx,
+		cancelWriterCtx: cancel,
+		rc:              remoteReader,
+		bw:              bw,
+		desc:            desc,
+		remaining:       desc.Size,
+		repoName:        named,
+		dgst:            dgst,
+		scheduler:       pr.scheduler,
+		ttl:             pr.ttl,
+		releaseInflight: releaseInflight,
+	}, nil
 }
 
-func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) (bool, error) {
-	if !pbs.rangePassthrough || r.Method != http.MethodGet || r.Header.Get("Range") == "" {
-		return false, nil
+// ServeBlobRange forwards HTTP Range requests directly to upstream on a cache
+// miss when rangePassthrough is enabled, without populating the local cache.
+// Returns served=false when the request should be handled by the normal GetBlob path.
+func (pr *proxyingRegistry) ServeBlobRange(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, dgst digest.Digest) (v1.Descriptor, bool, error) {
+	if !pr.rangePassthrough || r.Method != http.MethodGet || r.Header.Get("Range") == "" {
+		return v1.Descriptor{}, false, nil
+	}
+
+	// If cached locally, let normal GetBlob + http.ServeContent serve the range.
+	if _, err := pr.local.ResolveBlob(ctx, repo, dgst); err == nil {
+		return v1.Descriptor{}, false, nil
+	}
+
+	if err := pr.authChallenger.tryEstablishChallenges(ctx); err != nil {
+		return v1.Descriptor{}, true, err
+	}
+
+	remoteRepo, _, err := pr.remoteRepository(ctx, repo)
+	if err != nil {
+		return v1.Descriptor{}, true, err
 	}
 
 	// Range responses, including a full 200 fallback, never enter the cache
 	// writer or the digest-wide inflight path.
 	ctx, w = dcontext.WithResponseWriter(ctx, w)
-	err := pbs.remoteStore.ServeBlob(ctx, w, r, dgst)
-	status := ctx.Value("http.response.status")
+	err = remoteRepo.Blobs(ctx).ServeBlob(ctx, w, r, dgst)
+	status, _ := ctx.Value("http.response.status").(int)
+	var desc v1.Descriptor
 	if err == nil && (status == http.StatusOK || status == http.StatusPartialContent) {
-		written := ctx.Value("http.response.written").(int64)
+		written, _ := ctx.Value("http.response.written").(int64)
 		proxyMetrics.BlobPull(uint64(written))
 		proxyMetrics.BlobPush(uint64(written), false)
+
+		desc = v1.Descriptor{
+			Digest:    dgst,
+			MediaType: w.Header().Get("Content-Type"),
+			Size:      blobSizeFromHeaders(w.Header(), written),
+		}
 	}
-	return true, err
+	return desc, true, err
 }
 
-func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
-	served, err := pbs.serveLocal(ctx, w, r, dgst)
-	if err != nil {
-		slog.ErrorContext(ctx, "error serving blob from local storage", "error", err)
-		return err
-	}
-
-	if served {
-		return nil
-	}
-
-	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
-		return err
-	}
-
-	if served, err := pbs.serveBlobRange(ctx, w, r, dgst); served || err != nil {
-		return err
-	}
-
-	mu.Lock()
-	_, ok := inflight[dgst]
-	if ok {
-		// If the blob has been serving in other requests.
-		// Will return the blob from the remote store directly.
-		// TODO Maybe we could reuse the these blobs are serving remotely and caching locally.
-		mu.Unlock()
-		desc, err := pbs.copyContent(ctx, dgst, w, w.Header())
-		if err == nil && desc.Size == 0 {
-			setResponseHeaders(w.Header(), desc, dgst)
-		}
-		return err
-	}
-	inflight[dgst] = struct{}{}
-	mu.Unlock()
-
-	defer func() {
-		mu.Lock()
-		delete(inflight, dgst)
-		mu.Unlock()
-	}()
-
-	// Create a detached context for the blob writer that won't be canceled
-	// when the HTTP request context is canceled. This allows the cache write
-	// to complete even if the client disconnects.
-	// Use the configured timeout to prevent hanging operations.
-	writerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pbs.cacheWriteTimeout)
-	defer cancel()
-
-	bw, err := pbs.localStore.Create(writerCtx)
-	if err != nil {
-		return err
-	}
-
-	committed := false
-	// Ensure the writer is canceled if we return early with an error
-	defer func() {
-		if !committed {
-			if err := bw.Cancel(writerCtx); err != nil {
-				slog.ErrorContext(ctx, "error canceling blob writer", "error", err)
+func blobSizeFromHeaders(h http.Header, fallback int64) int64 {
+	if cr := h.Get("Content-Range"); cr != "" {
+		if _, total, ok := strings.Cut(cr, "/"); ok && total != "*" {
+			if n, err := strconv.ParseInt(total, 10, 64); err == nil {
+				return n
 			}
 		}
-	}()
-
-	// Serving client and storing locally over same fetching request.
-	// This can prevent a redundant blob fetching.
-	multiWriter := io.MultiWriter(w, bw)
-	desc, err := pbs.copyContent(ctx, dgst, multiWriter, w.Header())
-	if err != nil {
-		return err
 	}
-
-	_, err = bw.Commit(writerCtx, desc)
-	if err != nil {
-		return err
-	}
-
-	committed = true
-
-	blobRef, err := reference.WithDigest(pbs.repositoryName, dgst)
-	if err != nil {
-		slog.ErrorContext(ctx, "error creating reference", "error", err)
-		return err
-	}
-
-	if pbs.scheduler != nil && pbs.ttl != nil {
-		if err := pbs.scheduler.AddBlob(blobRef, *pbs.ttl); err != nil {
-			slog.ErrorContext(ctx, "error adding blob", "error", err)
-			return err
+	if cl := h.Get("Content-Length"); cl != "" {
+		if n, err := strconv.ParseInt(cl, 10, 64); err == nil {
+			return n
 		}
 	}
+	return fallback
+}
 
-	// An empty blob has no body write. Its headers can go out once the cache
-	// has accepted it and the request has succeeded.
-	if desc.Size == 0 {
-		setResponseHeaders(w.Header(), desc, dgst)
+func (pr *proxyingRegistry) scheduleBlobExpiration(ctx context.Context, repoName reference.Named, dgst digest.Digest) {
+	if pr.scheduler == nil || pr.ttl == nil {
+		return
+	}
+	blobRef, err := reference.WithDigest(repoName, dgst)
+	if err != nil {
+		slog.ErrorContext(ctx, "error creating reference", "error", err)
+		return
+	}
+	if err := pr.scheduler.AddBlob(blobRef, *pr.ttl); err != nil {
+		slog.ErrorContext(ctx, "error adding blob", "error", err)
+	}
+}
+
+// proxyStreamBlobReader streams a blob directly from upstream without caching
+// locally (used when another request is already caching the same digest).
+type proxyStreamBlobReader struct {
+	rc        io.ReadCloser
+	desc      v1.Descriptor
+	remaining int64
+	recorded  bool
+}
+
+func (r *proxyStreamBlobReader) Descriptor() v1.Descriptor { return r.desc }
+
+func (r *proxyStreamBlobReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		r.recordMetrics()
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.rc.Read(p)
+	r.remaining -= int64(n)
+	if r.remaining == 0 || errors.Is(err, io.EOF) {
+		if r.remaining == 0 {
+			r.recordMetrics()
+			return n, io.EOF
+		}
+	}
+	return n, err
+}
+
+func (r *proxyStreamBlobReader) recordMetrics() {
+	if !r.recorded {
+		r.recorded = true
+		proxyMetrics.BlobPull(uint64(r.desc.Size))
+		proxyMetrics.BlobPush(uint64(r.desc.Size), false)
+	}
+}
+
+func (r *proxyStreamBlobReader) Close() error {
+	return r.rc.Close()
+}
+
+// proxyCachingBlobReader streams a blob from upstream while writing each chunk
+// into a local BlobWriter, committing on completion or canceling on early close.
+type proxyCachingBlobReader struct {
+	ctx             context.Context
+	writerCtx       context.Context
+	cancelWriterCtx context.CancelFunc
+	rc              io.ReadCloser
+	bw              distribution.BlobWriter
+	desc            v1.Descriptor
+	remaining       int64
+	repoName        reference.Named
+	dgst            digest.Digest
+	scheduler       *scheduler.TTLExpirationScheduler
+	ttl             *time.Duration
+	releaseInflight func()
+
+	committed bool
+	closed    bool
+}
+
+func (r *proxyCachingBlobReader) Descriptor() v1.Descriptor { return r.desc }
+
+func (r *proxyCachingBlobReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		if err := r.commit(); err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, readErr := r.rc.Read(p)
+	if n > 0 {
+		r.remaining -= int64(n)
+		if _, err := r.bw.Write(p[:n]); err != nil {
+			return n, err
+		}
+	}
+	if r.remaining == 0 {
+		if err := r.commit(); err != nil {
+			return n, err
+		}
+		return n, io.EOF
+	}
+	return n, readErr
+}
+
+func (r *proxyCachingBlobReader) commit() error {
+	if r.committed {
+		return nil
+	}
+	if _, err := r.bw.Commit(r.writerCtx, r.desc); err != nil {
+		return err
+	}
+	r.committed = true
+	proxyMetrics.BlobPull(uint64(r.desc.Size))
+	proxyMetrics.BlobPush(uint64(r.desc.Size), false)
+
+	if r.scheduler != nil && r.ttl != nil {
+		blobRef, err := reference.WithDigest(r.repoName, r.dgst)
+		if err != nil {
+			slog.ErrorContext(r.ctx, "error creating reference", "error", err)
+			return err
+		}
+		if err := r.scheduler.AddBlob(blobRef, *r.ttl); err != nil {
+			slog.ErrorContext(r.ctx, "error adding blob", "error", err)
+			return err
+		}
 	}
 	return nil
 }
 
-func (pbs *proxyBlobStore) Stat(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
-	desc, err := pbs.localStore.Stat(ctx, dgst)
-	if err == nil {
-		return desc, err
+func (r *proxyCachingBlobReader) Close() error {
+	if r.closed {
+		return nil
 	}
+	r.closed = true
+	defer r.releaseInflight()
+	defer r.cancelWriterCtx()
 
-	if err != distribution.ErrBlobUnknown {
-		return v1.Descriptor{}, err
+	if !r.committed {
+		if err := r.bw.Cancel(r.writerCtx); err != nil {
+			slog.ErrorContext(r.ctx, "error canceling blob writer", "error", err)
+		}
 	}
-
-	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
-		return v1.Descriptor{}, err
-	}
-
-	return pbs.remoteStore.Stat(ctx, dgst)
-}
-
-func (pbs *proxyBlobStore) Get(ctx context.Context, dgst digest.Digest) ([]byte, error) {
-	blob, err := pbs.localStore.Get(ctx, dgst)
-	if err == nil {
-		return blob, nil
-	}
-
-	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
-		return []byte{}, err
-	}
-
-	blob, err = pbs.remoteStore.Get(ctx, dgst)
-	if err != nil {
-		return []byte{}, err
-	}
-
-	_, err = pbs.localStore.Put(ctx, "", blob)
-	if err != nil {
-		return []byte{}, err
-	}
-	return blob, nil
-}
-
-// Unsupported functions
-func (pbs *proxyBlobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
-	return v1.Descriptor{}, distribution.ErrUnsupported
-}
-
-func (pbs *proxyBlobStore) Create(ctx context.Context, options ...distribution.BlobCreateOption) (distribution.BlobWriter, error) {
-	return nil, distribution.ErrUnsupported
-}
-
-func (pbs *proxyBlobStore) Resume(ctx context.Context, id string) (distribution.BlobWriter, error) {
-	return nil, distribution.ErrUnsupported
-}
-
-func (pbs *proxyBlobStore) Mount(ctx context.Context, sourceRepo reference.Named, dgst digest.Digest) (v1.Descriptor, error) {
-	return v1.Descriptor{}, distribution.ErrUnsupported
-}
-
-func (pbs *proxyBlobStore) Open(ctx context.Context, dgst digest.Digest) (io.ReadSeekCloser, error) {
-	return nil, distribution.ErrUnsupported
-}
-
-func (pbs *proxyBlobStore) Delete(ctx context.Context, dgst digest.Digest) error {
-	return distribution.ErrUnsupported
+	return r.rc.Close()
 }

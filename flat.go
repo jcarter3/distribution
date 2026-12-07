@@ -111,9 +111,10 @@ type Lister interface {
 
 // PushManifestParams holds optional parameters for Writer.PushManifest.
 type PushManifestParams struct {
-	Digest  digest.Digest // optional expected digest
-	Tags    []string      // optional tag(s) to assign atomically
-	IfMatch string        // optional ETag/digest precondition for conditional tag updates
+	Digest                digest.Digest // optional expected digest
+	Tags                  []string      // optional tag(s) to assign atomically
+	IfMatch               string        // optional ETag/digest precondition for conditional tag updates
+	SkipLayerVerification bool          // skip verifying referenced layers exist (used by pull-through caches)
 }
 
 // ListParams holds optional pagination parameters for Lister.Tags and

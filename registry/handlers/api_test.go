@@ -780,11 +780,7 @@ func TestBlobUploadResponseCloseError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repository, err := env.app.registry.Repository(env.ctx, name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upload, err := repository.Blobs(env.ctx).Create(env.ctx)
+	upload, err := env.app.registry.PushBlobChunked(env.ctx, name.Name(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,8 +793,7 @@ func TestBlobUploadResponseCloseError(t *testing.T) {
 		Context: &Context{
 			App:        env.app,
 			Context:    env.ctx,
-			RepoName:   repository.Named(),
-			Repository: repository,
+			RepoName:   name,
 			urlBuilder: env.builder,
 		},
 		Upload: closeErrorBlobWriter{BlobWriter: upload, err: closeErr},

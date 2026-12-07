@@ -31,17 +31,16 @@ import (
 func TestAppDispatcher(t *testing.T) {
 	driver := inmemory.New()
 	ctx := dcontext.Background()
-	registry, err := storage.NewRegistry(ctx, driver, storage.BlobDescriptorCacheProvider(memorycache.NewInMemoryBlobDescriptorCacheProvider(0)), storage.EnableDelete, storage.EnableRedirect)
+	registry, err := storage.NewFlatRegistry(ctx, driver, storage.BlobDescriptorCacheProvider(memorycache.NewInMemoryBlobDescriptorCacheProvider(0)), storage.EnableDelete, storage.EnableRedirect)
 	if err != nil {
 		t.Fatalf("error creating registry: %v", err)
 	}
 	app := &App{
-		Config:       &configuration.Configuration{},
-		Context:      ctx,
-		router:       v2.Router(),
-		driver:       driver,
-		registry:     registry,
-		flatRegistry: storage.AdaptNamespace(registry),
+		Config:   &configuration.Configuration{},
+		Context:  ctx,
+		router:   v2.Router(),
+		driver:   driver,
+		registry: registry,
 	}
 	server := httptest.NewServer(app)
 	defer server.Close()
@@ -254,7 +253,7 @@ func TestNewApp(t *testing.T) {
 }
 
 type testProxyCloser struct {
-	distribution.Namespace
+	distribution.Registry
 	closeCalled         bool
 	ctxCancelledOnClose bool
 	app                 *App
@@ -318,8 +317,8 @@ func TestAppShutdownDefersCancelAfterRegistryClose(t *testing.T) {
 	}
 	app := NewApp(ctx, &config)
 	closer := &testProxyCloser{
-		Namespace: app.registry,
-		app:       app,
+		Registry: app.registry,
+		app:      app,
 	}
 	app.registry = closer
 

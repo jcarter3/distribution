@@ -82,7 +82,7 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 	if mountDigest != "" && fromRepo != "" {
 		if dgst, err := digest.Parse(mountDigest); err == nil {
 			if fromRef, err := reference.WithName(fromRepo); err == nil {
-				desc, err := buh.flatRegistry.MountBlob(buh, fromRepo, repoName, dgst)
+				desc, err := buh.registry.MountBlob(buh, fromRepo, repoName, dgst)
 				if err == nil {
 					if l := buh.notify(r); l != nil {
 						if err := l.BlobMounted(buh.RepoName, desc, fromRef); err != nil {
@@ -100,7 +100,7 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	upload, err := buh.flatRegistry.PushBlobChunked(buh, repoName, 0)
+	upload, err := buh.registry.PushBlobChunked(buh, repoName, 0)
 	if err != nil {
 		if errors.Is(err, distribution.ErrUnsupported) {
 			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnsupported)
@@ -124,7 +124,7 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 // GetUploadStatus returns the status of a given upload, identified by id.
 func (buh *blobUploadHandler) GetUploadStatus(w http.ResponseWriter, r *http.Request) {
 	if buh.Upload == nil {
-		upload, err := buh.flatRegistry.PushBlobChunkedResume(buh, buh.RepoName.Name(), buh.UUID, -1, 0)
+		upload, err := buh.registry.PushBlobChunkedResume(buh, buh.RepoName.Name(), buh.UUID, -1, 0)
 		if err != nil {
 			if err == distribution.ErrBlobUploadUnknown {
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
@@ -340,7 +340,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 		return false
 	}
 
-	upload, err := ctx.flatRegistry.PushBlobChunkedResume(buh, repoName, buh.UUID, state.Offset, 0)
+	upload, err := ctx.registry.PushBlobChunkedResume(buh, repoName, buh.UUID, state.Offset, 0)
 	if err != nil {
 		slog.ErrorContext(ctx, "error resolving upload", "error", err)
 		if err == distribution.ErrBlobUploadUnknown {

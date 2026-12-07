@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,16 +15,13 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
-	"github.com/distribution/distribution/v3/notifications"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
-	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
-	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// Exercise the actual origin client and configuration wiring, including the
-// notification decorator. HEAD requests for metadata are not blob downloads.
+// Exercise the actual origin client and configuration wiring for range
+// passthrough. HEAD requests for metadata are not blob downloads.
 func TestProxyRangePassthrough(t *testing.T) {
 	data := []byte("0123456789abcdef")
 	dgst := digest.FromBytes(data)
@@ -81,40 +79,59 @@ proxy:
 			}
 			ctx := context.Background()
 			driver := inmemory.New()
-			local, err := storage.NewRegistry(ctx, driver)
+			localFlat, err := storage.NewFlatRegistry(ctx, driver)
 			if err != nil {
 				t.Fatal(err)
 			}
-			namespace, err := NewRegistryPullThroughCache(ctx, local, driver, config.Proxy)
+			localStats := make(map[string]int)
+			local := &statsBlobRegistry{Registry: localFlat, stats: localStats}
+			reg, err := NewRegistryPullThroughCache(ctx, local, driver, config.Proxy)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer namespace.(Closer).Close()
-			name, _ := reference.WithName("test/blob")
-			repo, err := namespace.Repository(ctx, name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pbs := repo.Blobs(ctx).(*proxyBlobStore)
-			stats := statsBlobStore{stats: make(map[string]int), blobs: pbs.localStore}
-			pbs.localStore = stats
-			listener := &rangePullListener{}
-			repo, _ = notifications.Listen(repo, nil, listener)
-			blobs := repo.Blobs(ctx)
-			serve := func(value, ifRange string) *httptest.ResponseRecorder {
+			defer reg.(Closer).Close()
+			pr := reg.(*proxyingRegistry)
+			repo := "test/blob"
+
+			serve := func(value, ifRange string) (*httptest.ResponseRecorder, int64) {
 				t.Helper()
 				req := httptest.NewRequest(http.MethodGet, "/", nil)
-				req.Header.Set("Range", value)
-				req.Header.Set("If-Range", ifRange)
+				if value != "" {
+					req.Header.Set("Range", value)
+				}
+				if ifRange != "" {
+					req.Header.Set("If-Range", ifRange)
+				}
 				req.Header.Set("Authorization", "Bearer downstream-only")
 				w := httptest.NewRecorder()
-				if err := blobs.ServeBlob(ctx, w, req, dgst); err != nil {
+				if value != "" {
+					desc, served, err := pr.ServeBlobRange(ctx, w, req, repo, dgst)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if served {
+						return w, desc.Size
+					}
+				}
+				br, err := pr.GetBlob(ctx, repo, dgst)
+				if err != nil {
 					t.Fatal(err)
 				}
-				return w
+				defer br.Close()
+				desc := br.Descriptor()
+				if rs, ok := br.(io.ReadSeeker); ok {
+					http.ServeContent(w, req, desc.Digest.String(), time.Time{}, rs)
+				} else {
+					w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+					if _, err := io.Copy(w, br); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return w, desc.Size
 			}
+
 			before := proxyMetrics.blobMetrics
-			w := serve("bytes=2-5", "")
+			w, descSize := serve("bytes=2-5", "")
 			wantStatus, wantBody, wantRange := http.StatusOK, string(data), ""
 			if tc.enabled {
 				wantStatus, wantBody, wantRange = http.StatusPartialContent, "2345", "bytes=2-5"
@@ -122,56 +139,44 @@ proxy:
 			if w.Code != wantStatus || w.Body.String() != wantBody || len(ranges) != 1 || ranges[0] != wantRange {
 				t.Fatalf("response %d %q, origin ranges %v", w.Code, w.Body.String(), ranges)
 			}
-			if listener.pulls != 1 || listener.size != int64(len(data)) {
-				t.Fatalf("pull descriptor: %+v", listener)
+			if descSize != int64(len(data)) {
+				t.Fatalf("pull descriptor size = %d, want %d", descSize, len(data))
 			}
 			if tc.enabled {
 				if w.Header().Get("Content-Range") != "bytes 2-5/16" || w.Header().Get("Content-Length") != "4" {
 					t.Fatal(w.Header())
 				}
-				if _, err := stats.Stat(ctx, dgst); err != distribution.ErrBlobUnknown || stats.stats["create"] != 0 {
-					t.Fatalf("range populated cache: %v %v", err, stats.stats)
+				if _, err := local.ResolveBlob(ctx, repo, dgst); err != distribution.ErrBlobUnknown || localStats["create"] != 0 {
+					t.Fatalf("range populated cache: %v %v", err, localStats)
 				}
 				after := proxyMetrics.blobMetrics
 				if after.BytesPulled-before.BytesPulled != 4 || after.BytesPushed-before.BytesPushed != 4 {
 					t.Fatalf("range metrics: before=%+v after=%+v", before, after)
 				}
-				w = serve("bytes=99-", "")
-				if w.Code != http.StatusRequestedRangeNotSatisfiable || listener.pulls != 1 || proxyMetrics.blobMetrics != after {
-					t.Fatalf("416 counted as a pull: status=%d pulls=%d metrics=%+v", w.Code, listener.pulls, proxyMetrics.blobMetrics)
+				w, _ = serve("bytes=99-", "")
+				if w.Code != http.StatusRequestedRangeNotSatisfiable || proxyMetrics.blobMetrics != after {
+					t.Fatalf("416 counted as a pull: status=%d metrics=%+v", w.Code, proxyMetrics.blobMetrics)
 				}
-				w = serve("bytes=2-5", `"stale"`)
-				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || stats.stats["create"] != 0 {
+				w, _ = serve("bytes=2-5", `"stale"`)
+				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || localStats["create"] != 0 {
 					t.Fatal("origin 200 fallback was changed or cached")
 				}
-				w = serve("", "")
+				w, _ = serve("", "")
 				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) {
 					t.Fatal("ordinary GET changed")
 				}
 			}
-			if stats.stats["create"] != 1 {
-				t.Fatalf("cache writers: %v", stats.stats)
+			if localStats["create"] != 1 {
+				t.Fatalf("cache writers: %v", localStats)
 			}
-			if _, err := stats.Stat(ctx, dgst); err != nil {
+			if _, err := local.ResolveBlob(ctx, repo, dgst); err != nil {
 				t.Fatal(err)
 			}
 			originGets := len(ranges)
-			w = serve("bytes=6-9", "")
+			w, _ = serve("bytes=6-9", "")
 			if w.Code != http.StatusPartialContent || w.Body.String() != "6789" || len(ranges) != originGets {
 				t.Fatalf("warm range: %d %q, origin ranges %v", w.Code, w.Body.String(), ranges)
 			}
 		})
 	}
-}
-
-type rangePullListener struct {
-	notifications.Listener
-	pulls int
-	size  int64
-}
-
-func (l *rangePullListener) BlobPulled(_ reference.Named, desc v1.Descriptor) error {
-	l.pulls++
-	l.size = desc.Size
-	return nil
 }

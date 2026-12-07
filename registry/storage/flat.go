@@ -96,7 +96,25 @@ func (a *namespaceAdapter) ResolveBlob(ctx context.Context, repo string, dgst di
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	return r.Blobs(ctx).Stat(ctx, dgst)
+	desc, err := r.Blobs(ctx).Stat(ctx, dgst)
+	if err != nil {
+		return v1.Descriptor{}, err
+	}
+	if a.reg != nil {
+		if _, ok := a.reg.blobServer.driver.(seekableReaderDriver); ok {
+			p, err := a.reg.blobStore.path(desc.Digest)
+			if err != nil {
+				return v1.Descriptor{}, err
+			}
+			if _, err := a.reg.blobServer.driver.Stat(ctx, p); err != nil {
+				if _, notFound := err.(driver.PathNotFoundError); notFound {
+					return v1.Descriptor{}, distribution.ErrBlobUnknown
+				}
+				return v1.Descriptor{}, err
+			}
+		}
+	}
+	return desc, nil
 }
 
 // GetBlob implements distribution.Reader.
@@ -359,18 +377,22 @@ func (a *namespaceAdapter) PushManifest(ctx context.Context, repo string, mediaT
 		return v1.Descriptor{}, distribution.ErrManifestUnverified{}
 	}
 
-	var opts []distribution.ManifestServiceOption
+	var putOpts []distribution.ManifestServiceOption
+	var serviceOpts []distribution.ManifestServiceOption
 	if params != nil {
 		for _, tag := range params.Tags {
-			opts = append(opts, distribution.WithTag(tag))
+			putOpts = append(putOpts, distribution.WithTag(tag))
+		}
+		if params.SkipLayerVerification {
+			serviceOpts = append(serviceOpts, SkipLayerVerification())
 		}
 	}
 
-	ms, err := r.Manifests(ctx)
+	ms, err := r.Manifests(ctx, serviceOpts...)
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	dgst, err := ms.Put(ctx, manifest, opts...)
+	dgst, err := ms.Put(ctx, manifest, putOpts...)
 	if err != nil {
 		return v1.Descriptor{}, err
 	}

@@ -31,7 +31,6 @@ import (
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
 	"github.com/distribution/distribution/v3/registry/auth"
 	registrymiddleware "github.com/distribution/distribution/v3/registry/middleware/registry"
-	repositorymiddleware "github.com/distribution/distribution/v3/registry/middleware/repository"
 	"github.com/distribution/distribution/v3/registry/proxy"
 	"github.com/distribution/distribution/v3/registry/storage"
 	memorycache "github.com/distribution/distribution/v3/registry/storage/cache/memory"
@@ -63,12 +62,10 @@ type App struct {
 
 	Config *configuration.Configuration
 
-	router           *mux.Router                    // main application router, configured with dispatchers
-	driver           storagedriver.StorageDriver    // driver maintains the app global storage driver instance.
-	registry         distribution.Namespace         // registry is the legacy namespace backend (used for proxy/middleware until migrated).
-	flatRegistry     distribution.Registry          // flatRegistry is the flat domain registry backend.
-	repoRemover      distribution.RepositoryRemover // repoRemover provides ability to delete repos
-	accessController auth.AccessController          // main access controller for application
+	router           *mux.Router                 // main application router, configured with dispatchers
+	driver           storagedriver.StorageDriver // driver maintains the app global storage driver instance.
+	registry         distribution.Registry       // registry is the flat domain registry backend.
+	accessController auth.AccessController       // main access controller for application
 
 	// httpHost is a parsed representation of the http.host parameter from
 	// the configuration. Only the Scheme and Host fields are used.
@@ -90,9 +87,6 @@ type App struct {
 
 	// deleteEnabled is true if the registry is configured to enable deletions.
 	deleteEnabled bool
-
-	// hasRepoMiddleware is true when legacy repository middleware is configured.
-	hasRepoMiddleware bool
 
 	cancel context.CancelFunc
 
@@ -306,7 +300,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			}
 			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
 			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			app.registry, err = storage.NewRegistry(app, app.driver, localOptions...)
+			app.registry, err = storage.NewFlatRegistry(app, app.driver, localOptions...)
 			if err != nil {
 				panic("could not create registry: " + err.Error())
 			}
@@ -324,7 +318,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 
 			cacheProvider := memorycache.NewInMemoryBlobDescriptorCacheProvider(blobDescriptorSize)
 			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			app.registry, err = storage.NewRegistry(app, app.driver, localOptions...)
+			app.registry, err = storage.NewFlatRegistry(app, app.driver, localOptions...)
 			if err != nil {
 				panic("could not create registry: " + err.Error())
 			}
@@ -338,7 +332,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 
 	if app.registry == nil {
 		// configure the registry if no cache section is available.
-		app.registry, err = storage.NewRegistry(app.Context, app.driver, options...)
+		app.registry, err = storage.NewFlatRegistry(app.Context, app.driver, options...)
 		if err != nil {
 			panic("could not create registry: " + err.Error())
 		}
@@ -369,14 +363,6 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		app.isCache = true
 		slog.InfoContext(app, "Registry configured as a proxy cache", "remote_url", config.Proxy.RemoteURL)
 	}
-	var ok bool
-	app.repoRemover, ok = app.registry.(distribution.RepositoryRemover)
-	if !ok {
-		slog.WarnContext(app, "Registry does not implement RepositoryRemover. Will not be able to delete repos and tags")
-	}
-
-	app.hasRepoMiddleware = len(config.Middleware["repository"]) > 0
-	app.flatRegistry = storage.AdaptNamespace(app.registry)
 
 	return app
 }
@@ -761,33 +747,6 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 			context.RepoName = nameRef
-			context.RepositoryRemover = context.App.repoRemover
-
-			if app.isCache || app.hasRepoMiddleware {
-				repository, err := app.registry.Repository(context, nameRef)
-				if err != nil {
-					slog.ErrorContext(context, "error resolving repository", "error", err)
-
-					switch err := err.(type) {
-					case distribution.ErrRepositoryUnknown:
-						context.Errors = append(context.Errors, errcode.ErrorCodeNameUnknown.WithDetail(err))
-					case distribution.ErrRepositoryNameInvalid:
-						context.Errors = append(context.Errors, errcode.ErrorCodeNameInvalid.WithDetail(err))
-					case errcode.Error:
-						context.Errors = append(context.Errors, err)
-					default:
-						context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-					}
-					return
-				}
-
-				context.Repository, err = applyRepoMiddleware(app, repository, app.Config.Middleware["repository"])
-				if err != nil {
-					slog.ErrorContext(context, "error initializing repository middleware", "error", err)
-					context.Errors = append(context.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-					return
-				}
-			}
 		}
 
 		dispatch(context, r, w)
@@ -986,7 +945,7 @@ func appendCatalogAccessRecord(accessRecords []auth.Access, r *http.Request) []a
 }
 
 // applyRegistryMiddleware wraps a registry instance with the configured middlewares
-func applyRegistryMiddleware(ctx context.Context, registry distribution.Namespace, driver storagedriver.StorageDriver, middlewares []configuration.Middleware) (distribution.Namespace, error) {
+func applyRegistryMiddleware(ctx context.Context, registry distribution.Registry, driver storagedriver.StorageDriver, middlewares []configuration.Middleware) (distribution.Registry, error) {
 	for _, mw := range middlewares {
 		rmw, err := registrymiddleware.Get(ctx, mw.Name, mw.Options, registry, driver)
 		if err != nil {
@@ -995,18 +954,6 @@ func applyRegistryMiddleware(ctx context.Context, registry distribution.Namespac
 		registry = rmw
 	}
 	return registry, nil
-}
-
-// applyRepoMiddleware wraps a repository with the configured middlewares
-func applyRepoMiddleware(ctx context.Context, repository distribution.Repository, middlewares []configuration.Middleware) (distribution.Repository, error) {
-	for _, mw := range middlewares {
-		rmw, err := repositorymiddleware.Get(ctx, mw.Name, mw.Options, repository)
-		if err != nil {
-			return nil, err
-		}
-		repository = rmw
-	}
-	return repository, nil
 }
 
 // applyStorageMiddleware wraps a storage driver with the configured middlewares

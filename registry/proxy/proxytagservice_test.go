@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"context"
+	"iter"
 	"reflect"
 	"sort"
 	"sync"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/distribution/reference"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -70,156 +72,175 @@ func (m *mockTagStore) List(ctx context.Context, limit int, last string) ([]stri
 		tags = append(tags, tag)
 	}
 	sort.Strings(tags)
-	result := make([]string, 0, limit)
+	var result []string
 	for _, tag := range tags {
-		if tag > last && len(result) < limit {
+		if tag > last {
+			if limit > 0 && len(result) >= limit {
+				break
+			}
 			result = append(result, tag)
 		}
 	}
 	return result, nil
 }
 
-func testProxyTagService(local, remote map[string]distribution.Descriptor) *proxyTagService {
+type mockTagRegistry struct {
+	*distribution.Funcs
+	tags *mockTagStore
+}
+
+func (m *mockTagRegistry) ResolveTag(ctx context.Context, _ string, tag string) (v1.Descriptor, error) {
+	return m.tags.Get(ctx, tag)
+}
+
+func (m *mockTagRegistry) DeleteTag(ctx context.Context, _ string, tag string) error {
+	return m.tags.Untag(ctx, tag)
+}
+
+func (m *mockTagRegistry) Tags(ctx context.Context, _ string, params *distribution.ListParams) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		limit := -1
+		last := ""
+		if params != nil {
+			last = params.StartAfter
+			if params.Limit > 0 {
+				limit = params.Limit
+			}
+		}
+		tags, err := m.tags.List(ctx, limit, last)
+		if err != nil {
+			yield("", err)
+			return
+		}
+		for _, tag := range tags {
+			if !yield(tag, nil) {
+				return
+			}
+		}
+	}
+}
+
+type mockRemoteRepo struct {
+	distribution.Repository
+	tags      distribution.TagService
+	manifests distribution.ManifestService
+	blobs     distribution.BlobStore
+}
+
+func (m *mockRemoteRepo) Tags(context.Context) distribution.TagService { return m.tags }
+func (m *mockRemoteRepo) Manifests(context.Context, ...distribution.ManifestServiceOption) (distribution.ManifestService, error) {
+	return m.manifests, nil
+}
+func (m *mockRemoteRepo) Blobs(context.Context) distribution.BlobStore { return m.blobs }
+
+func testProxyTags(local, remote map[string]v1.Descriptor) (*proxyingRegistry, *mockTagStore, *mockTagStore) {
 	if local == nil {
 		local = make(map[string]v1.Descriptor)
 	}
 	if remote == nil {
 		remote = make(map[string]v1.Descriptor)
 	}
-	return &proxyTagService{
-		localTags:      &mockTagStore{mapping: local},
-		remoteTags:     &mockTagStore{mapping: remote},
+	localTags := &mockTagStore{mapping: local}
+	remoteTags := &mockTagStore{mapping: remote}
+	pr := &proxyingRegistry{
+		local:          &mockTagRegistry{tags: localTags},
 		authChallenger: &mockChallenger{},
+		remoteRepoFn: func(context.Context, reference.Named) (distribution.Repository, error) {
+			return &mockRemoteRepo{tags: remoteTags}, nil
+		},
 	}
+	return pr, localTags, remoteTags
+}
+
+func collectTags(t *testing.T, seq iter.Seq2[string, error]) []string {
+	t.Helper()
+	var out []string
+	for tag, err := range seq {
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, tag)
+	}
+	return out
 }
 
 func TestGet(t *testing.T) {
 	remoteDesc := v1.Descriptor{Size: 42}
 	remoteTag := "remote"
-	proxyTags := testProxyTagService(map[string]v1.Descriptor{remoteTag: remoteDesc}, nil)
+	pr, localTags, remoteTags := testProxyTags(map[string]v1.Descriptor{remoteTag: remoteDesc}, nil)
 
 	ctx := context.Background()
+	repo := "foo/bar"
 
-	// Get pre-loaded tag
-	d, err := proxyTags.Get(ctx, remoteTag)
+	// Falls back to local tag when missing from remote.
+	d, err := pr.ResolveTag(ctx, repo, remoteTag)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if proxyTags.authChallenger.(*mockChallenger).count != 1 {
-		t.Fatalf("Expected 1 auth challenge call, got %#v", proxyTags.authChallenger)
+	if pr.authChallenger.(*mockChallenger).count != 1 {
+		t.Fatalf("Expected 1 auth challenge call, got %#v", pr.authChallenger)
 	}
-
 	if !reflect.DeepEqual(d, remoteDesc) {
-		t.Fatal("unable to get put tag")
+		t.Fatal("unable to get local fallback tag")
 	}
 
-	local, err := proxyTags.localTags.Get(ctx, remoteTag)
-	if err != nil {
-		t.Fatal("remote tag not pulled into store")
-	}
-
-	if !reflect.DeepEqual(local, remoteDesc) {
-		t.Fatal("unexpected descriptor pulled through")
-	}
-
-	// Manually overwrite remote tag
+	// Manually overwrite remote tag.
 	newRemoteDesc := v1.Descriptor{Size: 43}
-	err = proxyTags.remoteTags.Tag(ctx, remoteTag, newRemoteDesc)
-	if err != nil {
+	if err := remoteTags.Tag(ctx, remoteTag, newRemoteDesc); err != nil {
 		t.Fatal(err)
 	}
 
-	d, err = proxyTags.Get(ctx, remoteTag)
+	d, err = pr.ResolveTag(ctx, repo, remoteTag)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if proxyTags.authChallenger.(*mockChallenger).count != 2 {
-		t.Fatalf("Expected 2 auth challenge calls, got %#v", proxyTags.authChallenger)
+	if pr.authChallenger.(*mockChallenger).count != 2 {
+		t.Fatalf("Expected 2 auth challenge calls, got %#v", pr.authChallenger)
 	}
-
 	if !reflect.DeepEqual(d, newRemoteDesc) {
-		t.Fatal("unable to get put tag")
+		t.Fatal("unable to get updated remote tag")
 	}
 
-	_, err = proxyTags.localTags.Get(ctx, remoteTag)
-	if err != nil {
-		t.Fatal("remote tag not pulled into store")
+	// DeleteTag removes locally without affecting remote.
+	if err := pr.DeleteTag(ctx, repo, remoteTag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localTags.Get(ctx, remoteTag); err == nil {
+		t.Fatal("Expected error getting deleted local tag")
+	}
+	if _, err := remoteTags.Get(ctx, remoteTag); err != nil {
+		t.Fatal("remote tag should not be untagged with DeleteTag")
 	}
 
-	// untag, ensure it's removed locally, but present in remote
-	err = proxyTags.Untag(ctx, remoteTag)
-	if err != nil {
+	// Remote tag is still resolved from upstream.
+	if _, err := pr.ResolveTag(ctx, repo, remoteTag); err != nil {
+		t.Fatal("untagged tag should still resolve from remote")
+	}
+	if pr.authChallenger.(*mockChallenger).count != 3 {
+		t.Fatalf("Expected 3 auth challenge calls, got %#v", pr.authChallenger)
+	}
+
+	// Add another tag and verify listing + pagination.
+	if err := remoteTags.Tag(ctx, "funtag", v1.Descriptor{Size: 42}); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = proxyTags.localTags.Get(ctx, remoteTag)
-	if err == nil {
-		t.Fatal("Expected error getting Untag'd tag")
+	all := collectTags(t, pr.Tags(ctx, repo, nil))
+	if len(all) != 2 || all[0] != "funtag" || all[1] != "remote" {
+		t.Fatalf("Unexpected tags returned from Tags(nil): %v", all)
 	}
 
-	_, err = proxyTags.remoteTags.Get(ctx, remoteTag)
-	if err != nil {
-		t.Fatal("remote tag should not be untagged with proxyTag.Untag")
+	list := collectTags(t, pr.Tags(ctx, repo, &distribution.ListParams{Limit: 1}))
+	if len(list) != 1 || list[0] != "funtag" {
+		t.Fatalf("Unexpected tags returned from Tags(limit=1): %v", list)
 	}
 
-	_, err = proxyTags.Get(ctx, remoteTag)
-	if err != nil {
-		t.Fatal("untagged tag should be pulled through")
+	list2 := collectTags(t, pr.Tags(ctx, repo, &distribution.ListParams{Limit: 1, StartAfter: "funtag"}))
+	if len(list2) != 1 || list2[0] != "remote" {
+		t.Fatalf("Unexpected tags returned from Tags(limit=1, last=funtag): %v", list2)
 	}
 
-	if proxyTags.authChallenger.(*mockChallenger).count != 3 {
-		t.Fatalf("Expected 3 auth challenge calls, got %#v", proxyTags.authChallenger)
-	}
-
-	// Add another tag.  Ensure both tags appear in 'All'
-	err = proxyTags.remoteTags.Tag(ctx, "funtag", v1.Descriptor{Size: 42})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	all, err := proxyTags.All(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(all) != 2 {
-		t.Fatalf("Unexpected tag length returned from All() : %d ", len(all))
-	}
-
-	sort.Strings(all)
-	if all[0] != "funtag" && all[1] != "remote" {
-		t.Fatalf("Unexpected tags returned from All() : %v ", all)
-	}
-
-	list, err := proxyTags.List(ctx, 1, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(list) != 1 {
-		t.Fatalf("Unexpected tag length returned from List() : %d ", len(list))
-	}
-
-	if list[0] != "funtag" {
-		t.Fatalf("Unexpected tags returned from List() : %v ", list)
-	}
-
-	list2, err := proxyTags.List(ctx, 1, "funtag")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(list2) != 1 {
-		t.Fatalf("Unexpected tag length returned from List() : %d ", len(list2))
-	}
-
-	if list2[0] != "remote" {
-		t.Fatalf("Unexpected tags returned from List() : %v ", list2)
-	}
-
-	if proxyTags.authChallenger.(*mockChallenger).count != 6 {
-		t.Fatalf("Expected 6 auth challenge calls, got %#v", proxyTags.authChallenger)
+	if pr.authChallenger.(*mockChallenger).count != 6 {
+		t.Fatalf("Expected 6 auth challenge calls, got %#v", pr.authChallenger)
 	}
 }

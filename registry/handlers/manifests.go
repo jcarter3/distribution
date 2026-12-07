@@ -133,7 +133,7 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 		if r.Header.Get("If-None-Match") != "" {
 			// Resolve tag first so conditional requests can return 304 without
 			// reading the full manifest payload.
-			desc, err = imh.flatRegistry.ResolveTag(imh, repo, imh.Tag)
+			desc, err = imh.registry.ResolveTag(imh, repo, imh.Tag)
 			if err != nil {
 				imh.appendManifestGetError(err)
 				return
@@ -143,9 +143,9 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
-			br, err = imh.flatRegistry.GetManifest(imh, repo, imh.Digest)
+			br, err = imh.registry.GetManifest(imh, repo, imh.Digest)
 		} else {
-			br, err = imh.flatRegistry.GetTag(imh, repo, imh.Tag)
+			br, err = imh.registry.GetTag(imh, repo, imh.Tag)
 		}
 		if err != nil {
 			imh.appendManifestGetError(err)
@@ -158,7 +158,7 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		br, err = imh.flatRegistry.GetManifest(imh, repo, imh.Digest)
+		br, err = imh.registry.GetManifest(imh, repo, imh.Digest)
 		if err != nil {
 			imh.appendManifestGetError(err)
 			return
@@ -210,7 +210,7 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		subReader, err := imh.flatRegistry.GetManifest(imh, repo, manifestDigest)
+		subReader, err := imh.registry.GetManifest(imh, repo, manifestDigest)
 		if err != nil {
 			if _, ok := err.(distribution.ErrManifestUnknownRevision); ok {
 				imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithDetail(err))
@@ -348,7 +348,7 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	_, err = imh.flatRegistry.PushManifest(imh, imh.RepoName.Name(), mediaType, payload, params)
+	_, err = imh.registry.PushManifest(imh, imh.RepoName.Name(), mediaType, payload, params)
 	if err != nil {
 		// TODO(stevvooe): These error handling switches really need to be
 		// handled by an app global mapper.
@@ -500,7 +500,7 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 
 	if imh.Tag != "" {
 		slog.DebugContext(imh, "DeleteImageTag")
-		if err := imh.flatRegistry.DeleteTag(imh.Context, repo, imh.Tag); err != nil {
+		if err := imh.registry.DeleteTag(imh.Context, repo, imh.Tag); err != nil {
 			if errors.Is(err, distribution.ErrUnsupported) {
 				imh.Errors = append(imh.Errors, errcode.ErrorCodeUnsupported.WithDetail(err))
 				return
@@ -522,7 +522,7 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if err := imh.flatRegistry.DeleteManifest(imh, repo, imh.Digest); err != nil {
+	if err := imh.registry.DeleteManifest(imh, repo, imh.Digest); err != nil {
 		switch err {
 		case digest.ErrDigestUnsupported, digest.ErrDigestInvalidFormat:
 			imh.Errors = append(imh.Errors, errcode.ErrorCodeDigestInvalid)

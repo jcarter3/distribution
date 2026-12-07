@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/notifications"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
@@ -26,13 +25,6 @@ type Context struct {
 
 	// RepoName is the validated repository name for the current request.
 	RepoName reference.Named
-
-	// Repository is the legacy per-request repository handle, populated only
-	// when pull-through proxy or legacy repository middleware is configured.
-	Repository distribution.Repository
-
-	// RepositoryRemover provides method to delete a repository
-	RepositoryRemover distribution.RepositoryRemover
 
 	// Errors is a collection of errors encountered during the request to be
 	// returned to the client API. If errors are added to the collection, the
