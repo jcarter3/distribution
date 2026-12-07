@@ -70,7 +70,7 @@ func (th *tagsHandler) GetTags(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		for tag, err := range th.flatRegistry.Tags(th.Context, repoName, params) {
+		for tag, err := range th.registry.Tags(th.Context, repoName, params) {
 			if err != nil {
 				switch err := err.(type) {
 				case distribution.ErrRepositoryUnknown:

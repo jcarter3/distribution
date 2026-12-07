@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"iter"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -25,9 +26,10 @@ import (
 
 var repositoryTTL = 24 * 7 * time.Hour
 
-// proxyingRegistry fetches content from a remote registry and caches it locally
+// proxyingRegistry fetches content from a remote registry and caches it locally.
 type proxyingRegistry struct {
-	embedded          distribution.Namespace // provides local registry functionality
+	*distribution.Funcs
+	local             distribution.Registry // provides local registry functionality
 	scheduler         *scheduler.TTLExpirationScheduler
 	ttl               *time.Duration
 	cacheWriteTimeout time.Duration
@@ -35,10 +37,13 @@ type proxyingRegistry struct {
 	remoteURL         url.URL
 	authChallenger    authChallenger
 	basicAuth         auth.CredentialStore
+	remoteRepoFn      func(ctx context.Context, name reference.Named) (distribution.Repository, error)
 }
 
-// NewRegistryPullThroughCache creates a registry acting as a pull through cache
-func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy) (distribution.Namespace, error) {
+var _ distribution.Registry = (*proxyingRegistry)(nil)
+
+// NewRegistryPullThroughCache creates a registry acting as a pull through cache.
+func NewRegistryPullThroughCache(ctx context.Context, local distribution.Registry, driver driver.StorageDriver, config configuration.Proxy) (distribution.Registry, error) {
 	remoteURL, err := url.Parse(config.RemoteURL)
 	if err != nil {
 		return nil, err
@@ -67,58 +72,29 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	if ttl != nil {
 		s = scheduler.New(ctx, driver, "/scheduler-state.json")
 		s.OnBlobExpire(func(ref reference.Reference) error {
-			var r reference.Canonical
-			var ok bool
-			if r, ok = ref.(reference.Canonical); !ok {
+			r, ok := ref.(reference.Canonical)
+			if !ok {
 				return fmt.Errorf("unexpected reference type : %T", ref)
 			}
 
-			repo, err := registry.Repository(ctx, r)
-			if err != nil {
-				return err
-			}
-
-			blobs := repo.Blobs(ctx)
-
 			// Clear the repository reference and descriptor caches
-			err = blobs.Delete(ctx, r.Digest())
-			if err != nil {
+			if err := local.DeleteBlob(ctx, r.Name(), r.Digest()); err != nil {
 				return err
 			}
 
-			err = v.RemoveBlob(r.Digest().String())
-			if err != nil {
-				return err
-			}
-
-			return nil
+			return v.RemoveBlob(r.Digest().String())
 		})
 
 		s.OnManifestExpire(func(ref reference.Reference) error {
-			var r reference.Canonical
-			var ok bool
-			if r, ok = ref.(reference.Canonical); !ok {
+			r, ok := ref.(reference.Canonical)
+			if !ok {
 				return fmt.Errorf("unexpected reference type : %T", ref)
 			}
 
-			repo, err := registry.Repository(ctx, r)
-			if err != nil {
-				return err
-			}
-
-			manifests, err := repo.Manifests(ctx)
-			if err != nil {
-				return err
-			}
-			err = manifests.Delete(ctx, r.Digest())
-			if err != nil {
-				return err
-			}
-			return nil
+			return local.DeleteManifest(ctx, r.Name(), r.Digest())
 		})
 
-		err = s.Start()
-		if err != nil {
+		if err := s.Start(); err != nil {
 			return nil, err
 		}
 	}
@@ -136,8 +112,8 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
-	return &proxyingRegistry{
-		embedded:          registry,
+	pr := &proxyingRegistry{
+		local:             local,
 		scheduler:         s,
 		ttl:               ttl,
 		cacheWriteTimeout: cacheWriteTimeout,
@@ -149,15 +125,13 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 			cs:        cs,
 		},
 		basicAuth: b,
-	}, nil
+	}
+	pr.remoteRepoFn = pr.defaultRemoteRepository
+	return pr, nil
 }
 
-func (pr *proxyingRegistry) Scope() distribution.Scope {
-	return distribution.GlobalScope
-}
-
-func (pr *proxyingRegistry) Repositories(ctx context.Context, repos []string, last string) (n int, err error) {
-	return pr.embedded.Repositories(ctx, repos, last)
+func (pr *proxyingRegistry) Repositories(ctx context.Context, params *distribution.ListParams) iter.Seq2[string, error] {
+	return pr.local.Repositories(ctx, params)
 }
 
 type slogDebugfAdapter struct {
@@ -187,62 +161,24 @@ func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository s
 		auth.NewTokenHandlerWithOptions(tkopts), auth.NewBasicHandler(pr.basicAuth))
 }
 
-func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
+func (pr *proxyingRegistry) defaultRemoteRepository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
 	tr := transport.NewTransport(http.DefaultTransport, pr.upstreamAuthorizer(ctx, name.Name(), http.DefaultTransport))
-	localRepo, err := pr.embedded.Repository(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	localManifests, err := localRepo.Manifests(ctx, storage.SkipLayerVerification())
-	if err != nil {
-		return nil, err
-	}
-
-	remoteRepo, err := client.NewRepository(name, pr.remoteURL.String(), tr)
-	if err != nil {
-		return nil, err
-	}
-
-	remoteManifests, err := remoteRepo.Manifests(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return &proxiedRepository{
-		blobStore: &proxyBlobStore{
-			localStore:        localRepo.Blobs(ctx),
-			remoteStore:       remoteRepo.Blobs(ctx),
-			scheduler:         pr.scheduler,
-			ttl:               pr.ttl,
-			cacheWriteTimeout: pr.cacheWriteTimeout,
-			rangePassthrough:  pr.rangePassthrough,
-			repositoryName:    name,
-			authChallenger:    pr.authChallenger,
-		},
-		manifests: &proxyManifestStore{
-			repositoryName:  name,
-			localManifests:  localManifests, // Options?
-			remoteManifests: remoteManifests,
-			ctx:             ctx,
-			scheduler:       pr.scheduler,
-			ttl:             pr.ttl,
-			authChallenger:  pr.authChallenger,
-		},
-		name: name,
-		tags: &proxyTagService{
-			localTags:      localRepo.Tags(ctx),
-			remoteTags:     remoteRepo.Tags(ctx),
-			authChallenger: pr.authChallenger,
-		},
-	}, nil
+	return client.NewRepository(name, pr.remoteURL.String(), tr)
 }
 
-func (pr *proxyingRegistry) Blobs() distribution.BlobEnumerator {
-	return pr.embedded.Blobs()
-}
-
-func (pr *proxyingRegistry) BlobStatter() distribution.BlobStatter {
-	return pr.embedded.BlobStatter()
+func (pr *proxyingRegistry) remoteRepository(ctx context.Context, repo string) (distribution.Repository, reference.Named, error) {
+	named, err := reference.WithName(repo)
+	if err != nil {
+		return nil, nil, distribution.ErrRepositoryNameInvalid{
+			Name:   repo,
+			Reason: err,
+		}
+	}
+	remoteRepo, err := pr.remoteRepoFn(ctx, named)
+	if err != nil {
+		return nil, nil, err
+	}
+	return remoteRepo, named, nil
 }
 
 type Closer interface {
@@ -312,30 +248,4 @@ func (r *remoteAuthChallenger) tryEstablishChallenges(ctx context.Context) error
 	slog.InfoContext(ctx, "challenge established with upstream", "url", remoteURL.Redacted())
 
 	return nil
-}
-
-// proxiedRepository uses proxying blob and manifest services to serve content
-// locally, or pulling it through from a remote and caching it locally if it doesn't
-// already exist
-type proxiedRepository struct {
-	blobStore distribution.BlobStore
-	manifests distribution.ManifestService
-	name      reference.Named
-	tags      distribution.TagService
-}
-
-func (pr *proxiedRepository) Manifests(ctx context.Context, options ...distribution.ManifestServiceOption) (distribution.ManifestService, error) {
-	return pr.manifests, nil
-}
-
-func (pr *proxiedRepository) Blobs(ctx context.Context) distribution.BlobStore {
-	return pr.blobStore
-}
-
-func (pr *proxiedRepository) Named() reference.Named {
-	return pr.name
-}
-
-func (pr *proxiedRepository) Tags(ctx context.Context) distribution.TagService {
-	return pr.tags
 }

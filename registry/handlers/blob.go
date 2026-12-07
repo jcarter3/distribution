@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,13 @@ import (
 )
 
 const blobCacheControlMaxAge = 365 * 24 * time.Hour
+
+// blobRangePasser is an optional capability implemented by backends (such as
+// the pull-through proxy) that can relay uncached HTTP Range requests directly
+// to an upstream without populating the local cache.
+type blobRangePasser interface {
+	ServeBlobRange(ctx context.Context, w http.ResponseWriter, r *http.Request, repo string, dgst digest.Digest) (v1.Descriptor, bool, error)
+}
 
 // blobDispatcher handles http blob requests.
 func blobDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
@@ -55,22 +63,63 @@ type blobHandler struct {
 	Digest digest.Digest
 }
 
-// GetBlob fetches the binary data from backend storage returns it in the
+// GetBlob fetches the binary data from backend storage and returns it in the
 // response.
 func (bh *blobHandler) GetBlob(w http.ResponseWriter, r *http.Request) {
 	slog.DebugContext(bh, "GetBlob")
 
-	// Legacy fallback for pull-through proxy / repository middleware until
-	// migrated to distribution.Registry.
-	if bh.Repository != nil {
-		bh.getBlobLegacy(w, r)
+	repo := bh.RepoName.Name()
+
+	if r.Method == http.MethodHead {
+		desc, err := bh.registry.ResolveBlob(bh, repo, bh.Digest)
+		if err != nil {
+			bh.appendBlobError(err)
+			return
+		}
+		if redir, ok := distribution.As[distribution.BlobRedirecter](bh.registry); ok {
+			redirectURL, err := redir.RedirectBlob(r, repo, desc)
+			if err != nil {
+				bh.appendBlobError(err)
+				return
+			}
+			if redirectURL != "" {
+				http.Redirect(w, r, redirectURL, http.StatusTemporaryRedirect)
+				bh.notifyBlobPulled(r, desc)
+				return
+			}
+		}
+
+		setBlobResponseHeaders(w, desc)
+		w.Header().Set("Accept-Ranges", "bytes")
+		if etagMatch(r, desc.Digest.String()) {
+			w.WriteHeader(http.StatusNotModified)
+		} else {
+			w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+			w.WriteHeader(http.StatusOK)
+		}
+		bh.notifyBlobPulled(r, desc)
 		return
 	}
 
-	repo := bh.RepoName.Name()
+	if r.Header.Get("Range") != "" {
+		if rp, ok := distribution.As[blobRangePasser](bh.registry); ok {
+			desc, served, err := rp.ServeBlobRange(bh, w, r, repo, bh.Digest)
+			if err != nil {
+				slog.DebugContext(bh, "unexpected error serving blob range", "error", err)
+				bh.appendBlobError(err)
+				return
+			}
+			if served {
+				if bh.Value("http.response.status") != http.StatusRequestedRangeNotSatisfiable {
+					bh.notifyBlobPulled(r, desc)
+				}
+				return
+			}
+		}
+	}
 
-	if redir, ok := distribution.As[distribution.BlobRedirecter](bh.flatRegistry); ok {
-		desc, err := bh.flatRegistry.ResolveBlob(bh, repo, bh.Digest)
+	if redir, ok := distribution.As[distribution.BlobRedirecter](bh.registry); ok {
+		desc, err := bh.registry.ResolveBlob(bh, repo, bh.Digest)
 		if err != nil {
 			bh.appendBlobError(err)
 			return
@@ -87,7 +136,7 @@ func (bh *blobHandler) GetBlob(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	br, err := bh.flatRegistry.GetBlob(bh, repo, bh.Digest)
+	br, err := bh.registry.GetBlob(bh, repo, bh.Digest)
 	if err != nil {
 		slog.DebugContext(bh, "unexpected error getting blob HTTP handler", "error", err)
 		bh.appendBlobError(err)
@@ -96,7 +145,6 @@ func (bh *blobHandler) GetBlob(w http.ResponseWriter, r *http.Request) {
 	defer br.Close()
 
 	desc := br.Descriptor()
-	setBlobResponseHeaders(w, desc)
 
 	var rs io.ReadSeeker
 	if u, ok := br.(interface{ Unwrap() io.ReadSeekCloser }); ok {
@@ -106,17 +154,14 @@ func (bh *blobHandler) GetBlob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rs != nil {
+		setBlobResponseHeaders(w, desc)
 		http.ServeContent(w, r, desc.Digest.String(), time.Time{}, rs)
-	} else if r.Method == http.MethodHead {
-		if etagMatch(r, desc.Digest.String()) {
-			w.WriteHeader(http.StatusNotModified)
-		} else {
-			w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
-			w.WriteHeader(http.StatusOK)
-		}
 	} else {
-		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
-		_, _ = io.Copy(w, br)
+		if err := copyBlobResponse(w, br, desc); err != nil {
+			slog.DebugContext(bh, "unexpected error streaming blob", "error", err)
+			bh.appendBlobError(err)
+			return
+		}
 	}
 
 	if bh.Value("http.response.status") != http.StatusRequestedRangeNotSatisfiable {
@@ -124,22 +169,39 @@ func (bh *blobHandler) GetBlob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (bh *blobHandler) getBlobLegacy(w http.ResponseWriter, r *http.Request) {
-	blobs := bh.Repository.Blobs(bh)
-	desc, err := blobs.Stat(bh, bh.Digest)
-	if err != nil {
-		bh.appendBlobError(err)
-		return
-	}
+type lazyBlobHeaderWriter struct {
+	w       http.ResponseWriter
+	desc    v1.Descriptor
+	written bool
+}
 
-	if err := blobs.ServeBlob(bh, w, r, desc.Digest); err != nil {
-		slog.DebugContext(bh, "unexpected error getting blob HTTP handler", "error", err)
-		bh.appendBlobError(err)
-		return
+func (lw *lazyBlobHeaderWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if bh.Value("http.response.status") != http.StatusRequestedRangeNotSatisfiable {
-		bh.notifyBlobPulled(r, desc)
+	if !lw.written {
+		setBlobResponseHeaders(lw.w, lw.desc)
+		lw.w.Header().Set("Content-Length", strconv.FormatInt(lw.desc.Size, 10))
+		lw.written = true
 	}
+	return lw.w.Write(p)
+}
+
+func copyBlobResponse(w http.ResponseWriter, br io.Reader, desc v1.Descriptor) error {
+	lw := &lazyBlobHeaderWriter{w: w, desc: desc}
+	if _, err := io.Copy(lw, br); err != nil {
+		// If headers were already committed, don't append a JSON error body.
+		if lw.written {
+			return nil
+		}
+		return err
+	}
+	if !lw.written {
+		setBlobResponseHeaders(w, desc)
+		w.Header().Set("Content-Length", strconv.FormatInt(desc.Size, 10))
+		w.WriteHeader(http.StatusOK)
+	}
+	return nil
 }
 
 func setBlobResponseHeaders(w http.ResponseWriter, desc v1.Descriptor) {
@@ -177,18 +239,13 @@ func (bh *blobHandler) notifyBlobPulled(r *http.Request, desc v1.Descriptor) {
 func (bh *blobHandler) DeleteBlob(w http.ResponseWriter, r *http.Request) {
 	slog.DebugContext(bh, "DeleteBlob")
 
-	var err error
-	if bh.Repository != nil {
-		err = bh.Repository.Blobs(bh).Delete(bh, bh.Digest)
-	} else {
-		err = bh.flatRegistry.DeleteBlob(bh, bh.RepoName.Name(), bh.Digest)
-	}
+	err := bh.registry.DeleteBlob(bh, bh.RepoName.Name(), bh.Digest)
 	if err != nil {
-		switch err {
-		case distribution.ErrUnsupported:
+		switch {
+		case errors.Is(err, distribution.ErrUnsupported):
 			bh.Errors = append(bh.Errors, errcode.ErrorCodeUnsupported)
 			return
-		case distribution.ErrBlobUnknown:
+		case errors.Is(err, distribution.ErrBlobUnknown):
 			bh.Errors = append(bh.Errors, errcode.ErrorCodeBlobUnknown)
 			return
 		default:
